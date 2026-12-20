@@ -1,6 +1,6 @@
 import multiprocessing
 import time
-from typing import List
+from typing import List, Optional
 
 import numpy as np
 
@@ -24,7 +24,7 @@ class LightShow:
         if len(effect_names) == 0:
             return
         elif len(effect_names) == 1:
-            duration = float("inf")
+            duration = None
         else:
             duration = EFFECT_DURATION_SECONDS
 
@@ -37,7 +37,7 @@ class LightShow:
         effect = effect_registry.get_effect(effect_name)
         effect(self._pixels, self._coords)
 
-    def _run_in_separate_proc(self, effect_names: List[str], duration: float):
+    def _run_in_separate_proc(self, effect_names: List[str], duration: Optional[float]):
         index = 0
         num_effects = len(effect_names)
 
