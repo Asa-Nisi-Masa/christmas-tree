@@ -159,8 +159,9 @@ def save_to_file(frames_to_xyz: Dict[int, tuple]):
     with open(PATH_SAVE, "w") as file:
         for i in range(TOTAL_LEDS):
             coordinates = frames_to_xyz[i]
-            if coordinates is not None:
-                x, y, z = coordinates
+            if coordinates is None:
+                continue
+            x, y, z = coordinates
             line = f"{i}, {x*6}, {y}, {z*6}\n"
             file.write(line)
 

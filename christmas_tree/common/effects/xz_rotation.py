@@ -41,8 +41,8 @@ def xz_rotation(pixels, coords):
     while True:
         t = time.time() - start
 
-        theta1 = (w * t) % 2 * np.pi
-        theta2 = (w * t + np.pi / 6) % 2 * np.pi
+        theta1 = (w * t) % (2 * np.pi)
+        theta2 = (w * t + np.pi / 6) % (2 * np.pi)
 
         for i in coords:
             x, y, z = coords[i]

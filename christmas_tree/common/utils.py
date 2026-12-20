@@ -58,10 +58,12 @@ def block_execution():
 
 def load_coordinates(path: str) -> Dict[int, Tuple[float]]:
     with open(path, "r") as file:
-        raw = file.read().splitlines()[:-1]
+        raw = file.read().splitlines()
 
     coords = {}
     for line in raw:
+        if not line.strip():
+            continue
         i, x, y, z = line.split(", ")
         i = int(i)
         x = float(x)
