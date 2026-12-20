@@ -32,7 +32,7 @@ In this repo, you can find code that allows you to:
 
 ## Setup
 
-The project uses [Poetry](https://python-poetry.org/docs/#installation) for dependency management. The dependencies are
+The project uses [uv](https://docs.astral.sh/uv/) for dependency management. The dependencies are
 split into three groups:
 
 - `camera` - dependencies related to capturing the LEDs and saving them as frames for later post-processing
@@ -40,8 +40,8 @@ split into three groups:
 effect simulations
 - `rpi` - dependencies related to displaying the effects using the Raspberry Pi ('prod' usage)
 
-To install a specific dependency group run `poetry install --with <group>`. For example, to install the dependencies for capturing the LEDs
-as frames, run `poetry install --with camera`
+To install a specific dependency group run `uv sync --group <group>`. For example, to install the dependencies for capturing the LEDs
+as frames, run `uv sync --group camera`. You can also pass the group straight to `uv run`, e.g. `uv run --group camera ...`
 
 For Raspberry Pi, you might have to install dependencies with `sudo`. For this, you can use the `requirements.txt` file under `christmas_tree/rpi`.
 You might have to run `sudo pip install` with the `--break-system-packages` flag.
@@ -56,7 +56,8 @@ Raspberry Pi (if you want to run the server) inside there.
 See my wiring in the sketch below. What's important is to not power the LEDs from the Raspberry Pi but to have a dedicated power supply.
 Also, I had to power the LED chain in multiple places for the LED brightness/color not to fall off too much due to internal resistance.
 
-I used the `D21` GPIO pin for the LED data channel, if that does not work for you try the other pins.
+I used the `D21` GPIO pin (physical pin 40) for the LED data channel. Make sure the Pi's GND is connected to the LED chain's GND,
+otherwise the data signal has no reference, if that does not work for you try the other pins.
 
 <img src="./assets/circuit.png" width="310" height="auto"/>
 
@@ -96,7 +97,7 @@ With the Christmas lights on the tree and camera set up, calibrate/tilt the came
 with the center of the tree:
 
 ```bash
-poetry run python3 -m christmas_tree.camera.calibrate
+uv run --group camera python -m christmas_tree.camera.calibrate
 ```
 
 Start the server on your Raspberry Pi with
@@ -110,13 +111,13 @@ and update the Pi's local network IP in the `christmas_tree.camera.capture_frame
 When ready, turn off the lights and capture the first set of images for the angle of 0 degrees (using your laptop/webcam driver):
 
 ```bash
-poetry run python3 -m christmas_tree.camera.capture_frames 0
+uv run --group camera python -m christmas_tree.camera.capture_frames 0
 ```
 
 Rotate the tree by X degrees (from the initial orientation) and repeat the same:
 
 ```bash
-poetry run python3 -m christmas_tree.camera.capture_frames X
+uv run --group camera python -m christmas_tree.camera.capture_frames X
 ```
 
 Repeat the process for multiple angles (in my case 0, 45, 90, ..., 315) worked quite well.
@@ -126,7 +127,7 @@ Repeat the process for multiple angles (in my case 0, 45, 90, ..., 315) worked q
 Calculate the coordinates from the frames captured with
 
 ```bash
-poetry run python3 -m christmas_tree.calculations.compute_coords
+uv run --group calculations python -m christmas_tree.calculations.compute_coords
 ```
 
 The script will inform you if there are any LEDs whose positions could not be determined. If that happens, play around
@@ -200,7 +201,7 @@ On your Raspberry Pi, run
 sudo python3 -m christmas_tree.rpi.server
 ```
 
-then visit <http://0.0.0.0:5000/> on your local computer, select the effects you want to be shown and click `Submit`.
+then visit `http://<pi-ip>:5000/` on your local computer, select the effects you want to be shown and click `Submit`.
 
 ## Simulating Effects
 

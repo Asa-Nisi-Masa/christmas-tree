@@ -1,1 +1,6 @@
-adafruit-circuitpython-neopixel==6.3.18
+adafruit-circuitpython-neopixel>=6.3.18
+adafruit-blinka
+rpi_ws281x
+Flask>=3.0.0
+numpy
+psutil

@@ -1,52 +1,47 @@
-[tool.poetry]
+[project]
 name = "christmas-tree"
 version = "0.1.0"
-description = ""
-authors = ["Asa-Nisi-Masa <john@example.com>"]
+description = "Controllable 3D-mapped Christmas tree lights"
 readme = "README.md"
-packages = [{include = "christmas_tree"}]
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "psutil>=7.1.3",
+]
 
-[tool.poetry.dependencies]
-python = ">=3.11,<4.0"
-psutil = "^7.1.3"
+[dependency-groups]
+camera = [
+    "opencv-python>=4.8.1.78",
+    "requests>=2.31.0",
+]
+calculations = [
+    "opencv-python>=4.8.1.78",
+    "requests>=2.31.0",
+    "pythreejs>=2.4.2",
+    "ipywidgets>=8.1.1",
+    "ipython>=8.12.3",
+    "ipykernel>=6.28.0",
+    "tqdm>=4.66.1",
+]
+rpi = [
+    "adafruit-circuitpython-neopixel>=6.3.18",
+    "adafruit-blinka",
+    "rpi_ws281x",
+    "Flask>=3.0.0",
+]
+dev = [
+    "pytest>=8.3.5",
+    "pre-commit>=3.5.0",
+]
 
-[tool.poetry.group.calculations]
-optional = true
-
-[tool.poetry.group.camera]
-optional = true
-
-[tool.poetry.group.rpi]
-optional = true
-
-[tool.poetry.group.calculations.dependencies]
-opencv-python = "^4.8.1.78"
-requests = "^2.31.0"
-pythreejs = "^2.4.2"
-ipywidgets = "^8.1.1"
-ipython = "^8.12.3"
-ipykernel = "^6.28.0"
-tqdm = "^4.66.1"
-
-[tool.poetry.group.camera.dependencies]
-opencv-python = "^4.8.1.78"
-numpy = "^2.3.5"
-requests = "^2.31.0"
-
-[tool.poetry.group.rpi.dependencies]
-adafruit-circuitpython-neopixel = "6.3.9"
-Flask = "3.0.0"
-
-[tool.poetry.group.dev.dependencies]
-pytest = "^8.3.5"
-pre-commit = "^3.5.0"
-
-[build-system]
-requires = ["poetry-core"]
-build-backend = "poetry.core.masonry.api"
+[tool.uv]
+package = false
 
 [tool.black]
 line-length = 109
 
 [tool.isort]
 profile = "black"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
