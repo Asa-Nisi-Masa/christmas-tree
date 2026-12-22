@@ -27,6 +27,7 @@ In this repo, you can find code that allows you to:
     - [Static Effects](#static-effects)
 - [Running Effects](#running-effects)
 - [Running the Server](#running-the-server)
+    - [Starting the Server on Boot](#starting-the-server-on-boot)
 - [Simulating Effects](#simulating-effects)
 
 
@@ -202,6 +203,17 @@ sudo python3 -m christmas_tree.rpi.server
 ```
 
 then visit `http://<pi-ip>:5000/` on your local computer, select the effects you want to be shown and click `Submit`.
+
+### Starting the Server on Boot
+
+To have the server start whenever the Pi boots (and restart if it crashes), run once from the repo root:
+
+```bash
+./setup_autostart.sh
+```
+
+This installs and starts a `christmas-tree` systemd service. Follow the logs with `journalctl -u christmas-tree -f`,
+and remove the service with `./setup_autostart.sh --uninstall`.
 
 ## Simulating Effects
 
