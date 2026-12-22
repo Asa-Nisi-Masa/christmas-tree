@@ -68,7 +68,7 @@ To display effects on the Christmas tree, we need to compute/approximate the 3D 
 
 ### Theory
 
-To get a good of the LED coordinates we repeat the image capturing from multiple angles. If, for each LED, we
+To get a good approximation of the LED coordinates we repeat the image capturing from multiple angles. If, for each LED, we
 capture the LED from `N` different angles, and measure where in each frame the LED appears, we can approximate the LED's
 x, y and z coordinates with:
 
