@@ -1,4 +1,3 @@
-import sys
 from pathlib import Path
 
 import board
@@ -26,6 +25,7 @@ pixels = neopixel.NeoPixel(
 pixels.fill((0, 0, 0))
 pixels.show()
 
+light_show = None
 if not Path(PATH_SAVE).exists():
     print(f"Couldn't find {PATH_SAVE} - server will be started for the initial coordinate capturing")
 else:
@@ -45,12 +45,59 @@ def ping():
     return "pong"
 
 
+@app.route("/status")
+def status():
+    if light_show is None:
+        return jsonify(
+            {
+                "selected_effects": [],
+                "current_effect": None,
+                "brightness": float(pixels.brightness),
+                "ready": False,
+            }
+        )
+
+    return jsonify({**light_show.get_status(), "ready": True})
+
+
 @app.route("/process", methods=["POST"])
 def process_data():
-    selected_effects = request.json.get("selected_effects", [])
+    if light_show is None:
+        return jsonify({"error": f"{PATH_SAVE} not found"}), 503
+
+    payload = request.get_json(silent=True) or {}
+    selected_effects = payload.get("selected_effects", [])
+    if not isinstance(selected_effects, list):
+        return jsonify({"error": "selected_effects must be a list"}), 400
+
+    valid_names = set(effect_registry.get_display_names())
+    unknown = [name for name in selected_effects if name not in valid_names]
+    if unknown:
+        return jsonify({"error": f"Unknown effect(s): {', '.join(unknown)}"}), 400
+
     light_show.show_effects(selected_effects)
 
-    return jsonify({"message": "Received!"})
+    return jsonify({"message": "Received!", **light_show.get_status()})
+
+
+@app.route("/brightness", methods=["POST"])
+def set_brightness():
+    payload = request.get_json(silent=True) or {}
+    brightness = payload.get("brightness")
+    try:
+        brightness = float(brightness)
+    except (TypeError, ValueError):
+        return jsonify({"error": "brightness must be a number between 0 and 1"}), 400
+
+    if not (0.0 <= brightness <= 1.0):
+        return jsonify({"error": "brightness must be between 0 and 1"}), 400
+
+    if light_show is not None:
+        light_show.set_brightness(brightness)
+    else:
+        pixels.brightness = brightness
+
+    return jsonify({"brightness": float(pixels.brightness)})
 
 
 @app.route("/fire/<int:led_id>", methods=["POST", "DELETE"])

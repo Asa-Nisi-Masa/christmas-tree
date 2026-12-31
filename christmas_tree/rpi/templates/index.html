@@ -1,40 +1,75 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-    <title>Admin</title>
-    <script src="https://code.jquery.com/jquery-3.6.0.min.js"></script>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>Christmas Tree</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
-    
-{% for string in effects %}
-    <input type="checkbox" name="checkbox" value="{{ string }}"> {{ string }}<br>
-{% endfor %}
+    <div class="app">
+        <header class="header">
+            <div class="header-row">
+                <h1 class="title">Christmas Tree</h1>
+                <div id="status-pill" class="status-pill" aria-live="polite">
+                    <span class="status-dot"></span>
+                    <span id="status-text">Connecting...</span>
+                </div>
+            </div>
+        </header>
 
-<button id="submit_btn">Submit</button>
+        <main class="main">
+            <section class="card brightness-card" aria-label="Brightness">
+                <div class="brightness-header">
+                    <label for="brightness-slider" class="section-label">Brightness</label>
+                    <span id="brightness-value" class="brightness-value">50%</span>
+                </div>
+                <input
+                    id="brightness-slider"
+                    class="brightness-slider"
+                    type="range"
+                    min="5"
+                    max="100"
+                    step="5"
+                    value="50"
+                >
+            </section>
 
-<script>
-    $(document).ready(function() {
-        $("#submit_btn").click(function() {
-            let selected_effects = [];
-            $("input[name='checkbox']:checked").each(function() {
-                selected_effects.push($(this).val());
-            });
+            <section class="effects-section" aria-label="Effects">
+                <div class="effects-header">
+                    <span class="section-label">Effects</span>
+                    <span class="section-hint">Pick one to loop, or several to cycle</span>
+                </div>
 
-            $.ajax({
-                url: '/process',
-                type: 'POST',
-                contentType: 'application/json',
-                data: JSON.stringify({'selected_effects': selected_effects}),
-                success: function(response) {
-                    console.log(response);
-                },
-                error: function(error) {
-                    console.log(error);
-                }
-            });
-        });
-    });
-</script>
+                <div id="effects-grid" class="effects-grid">
+                    {% for name in effects|sort %}
+                    <button
+                        type="button"
+                        class="effect-card"
+                        data-effect="{{ name }}"
+                        aria-pressed="false"
+                    >
+                        <span class="effect-name">{{ name }}</span>
+                        <span class="effect-meta">
+                            <span class="playing-badge" hidden>Playing</span>
+                            <span class="check-indicator" aria-hidden="true"></span>
+                        </span>
+                    </button>
+                    {% endfor %}
+                </div>
+            </section>
+        </main>
+    </div>
 
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <footer class="action-bar">
+        <div class="action-bar-inner">
+            <button id="off-btn" type="button" class="btn btn-off">Turn Off</button>
+            <button id="apply-btn" type="button" class="btn btn-primary">Play</button>
+        </div>
+    </footer>
+
+    <script src="{{ url_for('static', filename='app.js') }}" defer></script>
 </body>
 </html>
