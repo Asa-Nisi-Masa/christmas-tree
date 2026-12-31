@@ -1,5 +1,7 @@
 window.createTreeDrawer = function createTreeDrawer({ showToast, onDrawStateChange }) {
     const FLUSH_INTERVAL_MS = 50;
+    const FADE_INTERVAL_MS = 100;
+    const FADE_FACTOR = 0.86;
 
     const canvas = document.getElementById("tree-canvas");
     const ctx = canvas.getContext("2d");
@@ -9,6 +11,7 @@ window.createTreeDrawer = function createTreeDrawer({ showToast, onDrawStateChan
     const brushSlider = document.getElementById("brush-slider");
     const brushValue = document.getElementById("brush-value");
     const frontOnlyToggle = document.getElementById("front-only-toggle");
+    const fadeToggle = document.getElementById("fade-toggle");
     const eraserBtn = document.getElementById("eraser-btn");
     const clearBtn = document.getElementById("draw-clear-btn");
     const swatches = Array.from(document.querySelectorAll(".swatch[data-color]"));
@@ -33,6 +36,7 @@ window.createTreeDrawer = function createTreeDrawer({ showToast, onDrawStateChan
 
     let inFlight = false;
     let flushTimer = null;
+    let fadeTimer = null;
     let lastFlushTime = 0;
     let cssWidth = 0;
     let cssHeight = 0;
@@ -185,6 +189,53 @@ window.createTreeDrawer = function createTreeDrawer({ showToast, onDrawStateChan
         if (changed) {
             render();
             scheduleFlush();
+            ensureFadeLoop();
+        }
+    }
+
+    function stopFadeLoop() {
+        if (fadeTimer !== null) {
+            clearInterval(fadeTimer);
+            fadeTimer = null;
+        }
+    }
+
+    function ensureFadeLoop() {
+        if (!fadeToggle.checked || fadeTimer !== null || pixelColors.size === 0) return;
+        fadeTimer = setInterval(stepFade, FADE_INTERVAL_MS);
+    }
+
+    function stepFade() {
+        if (!fadeToggle.checked || pixelColors.size === 0) {
+            stopFadeLoop();
+            return;
+        }
+
+        let changed = false;
+        for (const [id, rgb] of Array.from(pixelColors.entries())) {
+            const nr = Math.floor(rgb[0] * FADE_FACTOR);
+            const ng = Math.floor(rgb[1] * FADE_FACTOR);
+            const nb = Math.floor(rgb[2] * FADE_FACTOR);
+
+            if (nr !== rgb[0] || ng !== rgb[1] || nb !== rgb[2]) {
+                const next = [nr, ng, nb];
+                if (nr === 0 && ng === 0 && nb === 0) {
+                    pixelColors.delete(id);
+                } else {
+                    pixelColors.set(id, next);
+                }
+                pendingUpdates.set(id, next);
+                changed = true;
+            }
+        }
+
+        if (changed) {
+            render();
+            scheduleFlush();
+        }
+
+        if (pixelColors.size === 0) {
+            stopFadeLoop();
         }
     }
 
@@ -230,6 +281,7 @@ window.createTreeDrawer = function createTreeDrawer({ showToast, onDrawStateChan
     }
 
     async function clearTree() {
+        stopFadeLoop();
         if (flushTimer !== null) {
             clearTimeout(flushTimer);
             flushTimer = null;
@@ -373,6 +425,14 @@ window.createTreeDrawer = function createTreeDrawer({ showToast, onDrawStateChan
 
     clearBtn.addEventListener("click", clearTree);
 
+    fadeToggle.addEventListener("change", () => {
+        if (fadeToggle.checked) {
+            ensureFadeLoop();
+        } else {
+            stopFadeLoop();
+        }
+    });
+
     window.addEventListener("resize", () => {
         if (loaded) resizeCanvas();
     });
@@ -383,6 +443,7 @@ window.createTreeDrawer = function createTreeDrawer({ showToast, onDrawStateChan
             requestAnimationFrame(resizeCanvas);
         },
         clearLocal() {
+            stopFadeLoop();
             pixelColors.clear();
             pendingUpdates.clear();
             render();
