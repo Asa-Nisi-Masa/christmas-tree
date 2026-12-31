@@ -202,7 +202,7 @@ On your Raspberry Pi, run
 sudo python3 -m christmas_tree.rpi.server
 ```
 
-then visit `http://<pi-ip>:5000/` on your phone or computer to select effects, adjust brightness, or turn the lights off.
+then visit `http://<pi-ip>:5000/` on your phone or computer to select effects, draw patterns on the tree in real time, or turn the lights off.
 
 ### Starting the Server on Boot
 

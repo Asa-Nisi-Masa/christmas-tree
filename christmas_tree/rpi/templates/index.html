@@ -16,26 +16,29 @@
                     <span id="status-text">Connecting...</span>
                 </div>
             </div>
+
+            <nav class="tabs" role="tablist" aria-label="Mode">
+                <button
+                    id="tab-effects"
+                    type="button"
+                    class="tab is-active"
+                    role="tab"
+                    aria-selected="true"
+                    data-tab="effects"
+                >Effects</button>
+                <button
+                    id="tab-draw"
+                    type="button"
+                    class="tab"
+                    role="tab"
+                    aria-selected="false"
+                    data-tab="draw"
+                >Draw</button>
+            </nav>
         </header>
 
         <main class="main">
-            <section class="card brightness-card" aria-label="Brightness">
-                <div class="brightness-header">
-                    <label for="brightness-slider" class="section-label">Brightness</label>
-                    <span id="brightness-value" class="brightness-value">50%</span>
-                </div>
-                <input
-                    id="brightness-slider"
-                    class="brightness-slider"
-                    type="range"
-                    min="5"
-                    max="100"
-                    step="5"
-                    value="50"
-                >
-            </section>
-
-            <section class="effects-section" aria-label="Effects">
+            <section id="panel-effects" class="effects-section" role="tabpanel" aria-labelledby="tab-effects">
                 <div class="effects-header">
                     <span class="section-label">Effects</span>
                     <span class="section-hint">Pick one to loop, or several to cycle</span>
@@ -58,18 +61,91 @@
                     {% endfor %}
                 </div>
             </section>
+
+            <section id="panel-draw" class="draw-section" role="tabpanel" aria-labelledby="tab-draw" hidden>
+                <div class="canvas-wrap">
+                    <canvas id="tree-canvas" aria-label="Christmas tree drawing canvas"></canvas>
+                    <div id="draw-empty-state" class="canvas-overlay" hidden>Loading tree...</div>
+                </div>
+
+                <div class="draw-controls">
+                    <div class="control-row">
+                        <div class="control-label-row">
+                            <label for="rotate-slider" class="section-label">Rotate</label>
+                            <span id="rotate-value" class="control-value">0&deg;</span>
+                        </div>
+                        <input
+                            id="rotate-slider"
+                            class="slider"
+                            type="range"
+                            min="0"
+                            max="360"
+                            step="1"
+                            value="0"
+                        >
+                    </div>
+
+                    <div class="control-row">
+                        <div class="control-label-row">
+                            <span class="section-label">Color</span>
+                            <button id="eraser-btn" type="button" class="pill-btn" aria-pressed="false">Eraser</button>
+                        </div>
+                        <div class="palette" id="color-palette">
+                            <button type="button" class="swatch is-active" data-color="#ff2a2a" style="--swatch:#ff2a2a" aria-label="Red"></button>
+                            <button type="button" class="swatch" data-color="#ff8c00" style="--swatch:#ff8c00" aria-label="Orange"></button>
+                            <button type="button" class="swatch" data-color="#ffd700" style="--swatch:#ffd700" aria-label="Gold"></button>
+                            <button type="button" class="swatch" data-color="#22e55b" style="--swatch:#22e55b" aria-label="Green"></button>
+                            <button type="button" class="swatch" data-color="#00d4ff" style="--swatch:#00d4ff" aria-label="Cyan"></button>
+                            <button type="button" class="swatch" data-color="#3b6cff" style="--swatch:#3b6cff" aria-label="Blue"></button>
+                            <button type="button" class="swatch" data-color="#d946ef" style="--swatch:#d946ef" aria-label="Magenta"></button>
+                            <button type="button" class="swatch" data-color="#fff4d6" style="--swatch:#fff4d6" aria-label="Warm White"></button>
+                            <label class="swatch swatch-custom" aria-label="Custom color">
+                                <input id="custom-color" type="color" value="#ff2a2a">
+                                <span aria-hidden="true">+</span>
+                            </label>
+                        </div>
+                    </div>
+
+                    <div class="control-row control-row-split">
+                        <div class="brush-group">
+                            <div class="control-label-row">
+                                <label for="brush-slider" class="section-label">Brush</label>
+                                <span id="brush-value" class="control-value">28px</span>
+                            </div>
+                            <input
+                                id="brush-slider"
+                                class="slider"
+                                type="range"
+                                min="12"
+                                max="64"
+                                step="2"
+                                value="28"
+                            >
+                        </div>
+
+                        <div class="draw-actions">
+                            <label class="toggle-chip">
+                                <input id="front-only-toggle" type="checkbox" checked>
+                                <span>Front only</span>
+                            </label>
+                            <button id="draw-clear-btn" type="button" class="pill-btn pill-btn-danger">Clear</button>
+                        </div>
+                    </div>
+                </div>
+            </section>
         </main>
     </div>
 
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-    <footer class="action-bar">
+    <footer id="effects-action-bar" class="action-bar">
         <div class="action-bar-inner">
             <button id="off-btn" type="button" class="btn btn-off">Turn Off</button>
             <button id="apply-btn" type="button" class="btn btn-primary">Play</button>
         </div>
     </footer>
 
+    <script src="{{ url_for('static', filename='draw.js') }}" defer></script>
     <script src="{{ url_for('static', filename='app.js') }}" defer></script>
 </body>
 </html>

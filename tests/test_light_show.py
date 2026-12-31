@@ -1,11 +1,10 @@
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from christmas_tree.rpi.light_show import LightShow
 
 
 class FakePixels:
-    def __init__(self, brightness=0.5):
-        self.brightness = brightness
+    def __init__(self):
         self.filled = []
         self.show_count = 0
 
@@ -17,18 +16,17 @@ class FakePixels:
 
 
 def test_initial_status():
-    pixels = FakePixels(brightness=0.5)
+    pixels = FakePixels()
     show = LightShow(pixels, coords={0: (0.0, 0.0, 0.0)})
 
     assert show.get_status() == {
         "selected_effects": [],
         "current_effect": None,
-        "brightness": 0.5,
     }
 
 
 def test_show_effects_and_clear():
-    pixels = FakePixels(brightness=0.5)
+    pixels = FakePixels()
     show = LightShow(pixels, coords={0: (0.0, 0.0, 0.0)})
 
     with (
@@ -40,6 +38,7 @@ def test_show_effects_and_clear():
         mock_kill.assert_called_once()
         mock_proc.assert_called_once()
         mock_proc.return_value.start.assert_called_once()
+        assert show.is_running() is True
         assert show.get_status()["selected_effects"] == ["Snow", "Rain"]
         assert show.get_status()["current_effect"] is None
 
@@ -47,43 +46,20 @@ def test_show_effects_and_clear():
         show._current_index.value = 1
         assert show.get_status()["current_effect"] == "Rain"
 
-        # Turning off clears selection and does not spawn a new process
-        mock_proc.reset_mock()
-        show.show_effects([])
-        mock_proc.assert_not_called()
+        # Stopping clears selection and LEDs
+        show.stop(clear_pixels=True)
+        assert show.is_running() is False
         assert show.get_status() == {
             "selected_effects": [],
             "current_effect": None,
-            "brightness": 0.5,
         }
 
-
-def test_set_brightness_clamps_and_restarts_only_when_active():
-    pixels = FakePixels(brightness=0.5)
-    show = LightShow(pixels, coords={0: (0.0, 0.0, 0.0)})
-
-    with (
-        patch("christmas_tree.rpi.light_show.kill_child_processes") as mock_kill,
-        patch("christmas_tree.rpi.light_show.multiprocessing.Process") as mock_proc,
-    ):
-        # When off, changing brightness updates pixels without restarting
-        show.set_brightness(0.8)
-        assert pixels.brightness == 0.8
-        mock_kill.assert_not_called()
-        mock_proc.assert_not_called()
-
-        # Clamping out-of-range values
-        show.set_brightness(1.5)
-        assert pixels.brightness == 1.0
-        show.set_brightness(-0.2)
-        assert pixels.brightness == 0.0
-
-        # When effects are active, changing brightness restarts them
-        show.show_effects(["Snow"])
-        mock_kill.reset_mock()
+        # Turning off via show_effects([]) does not spawn a new process
         mock_proc.reset_mock()
-
-        show.set_brightness(0.35)
-        assert pixels.brightness == 0.35
-        mock_kill.assert_called_once()
-        mock_proc.assert_called_once()
+        show.show_effects([])
+        mock_proc.assert_not_called()
+        assert show.is_running() is False
+        assert show.get_status() == {
+            "selected_effects": [],
+            "current_effect": None,
+        }

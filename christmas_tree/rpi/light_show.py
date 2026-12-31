@@ -17,14 +17,21 @@ class LightShow:
         self._selected_effects: List[str] = []
         self._current_index = multiprocessing.Value("i", -1)
 
-    def show_effects(self, effect_names: List[str]):
-        kill_child_processes()
+    def is_running(self) -> bool:
+        return len(self._selected_effects) > 0
 
-        self._pixels.fill((0, 0, 0))
-        self._pixels.show()
+    def stop(self, clear_pixels: bool = True):
+        kill_child_processes()
+        self._selected_effects = []
+        self._current_index.value = -1
+        if clear_pixels:
+            self._pixels.fill((0, 0, 0))
+            self._pixels.show()
+
+    def show_effects(self, effect_names: List[str]):
+        self.stop(clear_pixels=True)
 
         self._selected_effects = list(effect_names)
-        self._current_index.value = -1
 
         if len(effect_names) == 0:
             return
@@ -38,18 +45,12 @@ class LightShow:
         )
         parent_process.start()
 
-    def set_brightness(self, brightness: float):
-        self._pixels.brightness = max(0.0, min(1.0, float(brightness)))
-        if self._selected_effects:
-            self.show_effects(self._selected_effects)
-
     def get_status(self) -> Dict:
         idx = self._current_index.value
         current_effect = self._selected_effects[idx] if 0 <= idx < len(self._selected_effects) else None
         return {
             "selected_effects": list(self._selected_effects),
             "current_effect": current_effect,
-            "brightness": float(self._pixels.brightness),
         }
 
     def _show_single_effect(self, effect_name: str):

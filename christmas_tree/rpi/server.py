@@ -25,7 +25,9 @@ pixels = neopixel.NeoPixel(
 pixels.fill((0, 0, 0))
 pixels.show()
 
+coords = {}
 light_show = None
+is_drawing = False
 if not Path(PATH_SAVE).exists():
     print(f"Couldn't find {PATH_SAVE} - server will be started for the initial coordinate capturing")
 else:
@@ -52,16 +54,64 @@ def status():
             {
                 "selected_effects": [],
                 "current_effect": None,
-                "brightness": float(pixels.brightness),
+                "drawing": False,
                 "ready": False,
             }
         )
 
-    return jsonify({**light_show.get_status(), "ready": True})
+    return jsonify({**light_show.get_status(), "drawing": is_drawing, "ready": True})
+
+
+@app.route("/coords")
+def get_coords():
+    if light_show is None:
+        return jsonify({"error": f"{PATH_SAVE} not found"}), 503
+
+    return jsonify({"coords": [[i, x, y, z] for i, (x, y, z) in coords.items()]})
+
+
+@app.route("/draw", methods=["POST"])
+def draw():
+    global is_drawing
+
+    if light_show is None:
+        return jsonify({"error": f"{PATH_SAVE} not found"}), 503
+
+    payload = request.get_json(silent=True) or {}
+
+    if payload.get("clear"):
+        light_show.stop(clear_pixels=True)
+        is_drawing = False
+        return "", 204
+
+    updates = payload.get("pixels")
+    if not isinstance(updates, list):
+        return jsonify({"error": "pixels must be a list of [id, r, g, b]"}), 400
+
+    if light_show.is_running():
+        light_show.stop(clear_pixels=True)
+
+    for entry in updates:
+        if not isinstance(entry, list) or len(entry) != 4:
+            continue
+        led_id, r, g, b = entry
+        if not isinstance(led_id, int) or not (0 <= led_id < TOTAL_LEDS):
+            continue
+        pixels[led_id] = (
+            max(0, min(255, int(r))),
+            max(0, min(255, int(g))),
+            max(0, min(255, int(b))),
+        )
+
+    pixels.show()
+    is_drawing = True
+    return "", 204
 
 
 @app.route("/process", methods=["POST"])
 def process_data():
+    global is_drawing
+
     if light_show is None:
         return jsonify({"error": f"{PATH_SAVE} not found"}), 503
 
@@ -75,29 +125,10 @@ def process_data():
     if unknown:
         return jsonify({"error": f"Unknown effect(s): {', '.join(unknown)}"}), 400
 
+    is_drawing = False
     light_show.show_effects(selected_effects)
 
-    return jsonify({"message": "Received!", **light_show.get_status()})
-
-
-@app.route("/brightness", methods=["POST"])
-def set_brightness():
-    payload = request.get_json(silent=True) or {}
-    brightness = payload.get("brightness")
-    try:
-        brightness = float(brightness)
-    except (TypeError, ValueError):
-        return jsonify({"error": "brightness must be a number between 0 and 1"}), 400
-
-    if not (0.0 <= brightness <= 1.0):
-        return jsonify({"error": "brightness must be between 0 and 1"}), 400
-
-    if light_show is not None:
-        light_show.set_brightness(brightness)
-    else:
-        pixels.brightness = brightness
-
-    return jsonify({"brightness": float(pixels.brightness)})
+    return jsonify({"message": "Received!", **light_show.get_status(), "drawing": False})
 
 
 @app.route("/fire/<int:led_id>", methods=["POST", "DELETE"])

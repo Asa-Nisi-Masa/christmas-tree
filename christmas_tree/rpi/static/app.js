@@ -3,8 +3,10 @@
 
     const statusPill = document.getElementById("status-pill");
     const statusText = document.getElementById("status-text");
-    const brightnessSlider = document.getElementById("brightness-slider");
-    const brightnessValue = document.getElementById("brightness-value");
+    const tabButtons = Array.from(document.querySelectorAll(".tab"));
+    const panelEffects = document.getElementById("panel-effects");
+    const panelDraw = document.getElementById("panel-draw");
+    const effectsActionBar = document.getElementById("effects-action-bar");
     const effectCards = Array.from(document.querySelectorAll(".effect-card"));
     const offBtn = document.getElementById("off-btn");
     const applyBtn = document.getElementById("apply-btn");
@@ -13,7 +15,8 @@
     let selectedEffects = new Set();
     let activeEffects = new Set();
     let currentEffect = null;
-    let isDraggingBrightness = false;
+    let isDrawing = false;
+    let activeTab = "effects";
     let hasPendingChanges = false;
     let isBusy = false;
     let toastTimer = null;
@@ -38,7 +41,45 @@
     }
 
     function render() {
-        for (const card of effectCards) {
+        const drawer = window.createTreeDrawer
+        ? window.createTreeDrawer({
+              showToast,
+              onDrawStateChange(drawingActive) {
+                  renderStatus({
+                      selected_effects: [],
+                      current_effect: null,
+                      drawing: drawingActive,
+                      ready: true,
+                  });
+              },
+          })
+        : null;
+
+    function switchTab(tabName) {
+        activeTab = tabName;
+        const showDraw = tabName === "draw";
+
+        panelEffects.hidden = showDraw;
+        panelDraw.hidden = !showDraw;
+        effectsActionBar.hidden = showDraw;
+        document.body.classList.toggle("mode-draw", showDraw);
+
+        for (const btn of tabButtons) {
+            const isActive = btn.dataset.tab === tabName;
+            btn.classList.toggle("is-active", isActive);
+            btn.setAttribute("aria-selected", String(isActive));
+        }
+
+        if (showDraw && drawer) {
+            drawer.activate();
+        }
+    }
+
+    for (const btn of tabButtons) {
+        btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    }
+
+    for (const card of effectCards) {
             const name = card.dataset.effect;
             const isSelected = selectedEffects.has(name);
             const isPlaying = currentEffect === name;
@@ -69,21 +110,19 @@
     function renderStatus(data) {
         activeEffects = new Set(data.selected_effects || []);
         currentEffect = data.current_effect || null;
+        isDrawing = Boolean(data.drawing);
 
         if (!hasPendingChanges) {
             selectedEffects = new Set(activeEffects);
-        }
-
-        if (!isDraggingBrightness && typeof data.brightness === "number") {
-            const pct = Math.max(5, Math.min(100, Math.round(data.brightness * 100)));
-            brightnessSlider.value = String(pct);
-            brightnessValue.textContent = `${pct}%`;
         }
 
         statusPill.classList.remove("is-error");
         if (data.ready === false) {
             statusPill.classList.remove("is-active");
             statusText.textContent = "No coordinates.csv";
+        } else if (isDrawing) {
+            statusPill.classList.add("is-active");
+            statusText.textContent = "Drawing";
         } else if (activeEffects.size === 0) {
             statusPill.classList.remove("is-active");
             statusText.textContent = "Off";
@@ -132,6 +171,7 @@
 
             hasPendingChanges = false;
             selectedEffects = new Set(effectList);
+            if (drawer) drawer.clearLocal();
             renderStatus({ ...data, ready: true });
 
             // Poll once shortly after so current_effect reflects the newly forked process
@@ -146,21 +186,42 @@
         }
     }
 
-    async function sendBrightness(pct) {
-        try {
-            const res = await fetch("/brightness", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ brightness: pct / 100 }),
-            });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) {
-                throw new Error(data.error || `HTTP ${res.status}`);
-            }
-        } catch (err) {
-            showToast(`Failed to set brightness: ${err.message}`, true);
-            fetchStatus(true);
+    const drawer = window.createTreeDrawer
+        ? window.createTreeDrawer({
+              showToast,
+              onDrawStateChange(drawingActive) {
+                  renderStatus({
+                      selected_effects: [],
+                      current_effect: null,
+                      drawing: drawingActive,
+                      ready: true,
+                  });
+              },
+          })
+        : null;
+
+    function switchTab(tabName) {
+        activeTab = tabName;
+        const showDraw = tabName === "draw";
+
+        panelEffects.hidden = showDraw;
+        panelDraw.hidden = !showDraw;
+        effectsActionBar.hidden = showDraw;
+        document.body.classList.toggle("mode-draw", showDraw);
+
+        for (const btn of tabButtons) {
+            const isActive = btn.dataset.tab === tabName;
+            btn.classList.toggle("is-active", isActive);
+            btn.setAttribute("aria-selected", String(isActive));
         }
+
+        if (showDraw && drawer) {
+            drawer.activate();
+        }
+    }
+
+    for (const btn of tabButtons) {
+        btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     }
 
     for (const card of effectCards) {
@@ -182,16 +243,6 @@
     offBtn.addEventListener("click", () => {
         selectedEffects.clear();
         sendEffects([]);
-    });
-
-    brightnessSlider.addEventListener("input", () => {
-        isDraggingBrightness = true;
-        brightnessValue.textContent = `${brightnessSlider.value}%`;
-    });
-
-    brightnessSlider.addEventListener("change", () => {
-        isDraggingBrightness = false;
-        sendBrightness(Number(brightnessSlider.value));
     });
 
     // Initial load + periodic sync while tab is visible
