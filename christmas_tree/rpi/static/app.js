@@ -41,45 +41,7 @@
     }
 
     function render() {
-        const drawer = window.createTreeDrawer
-        ? window.createTreeDrawer({
-              showToast,
-              onDrawStateChange(drawingActive) {
-                  renderStatus({
-                      selected_effects: [],
-                      current_effect: null,
-                      drawing: drawingActive,
-                      ready: true,
-                  });
-              },
-          })
-        : null;
-
-    function switchTab(tabName) {
-        activeTab = tabName;
-        const showDraw = tabName === "draw";
-
-        panelEffects.hidden = showDraw;
-        panelDraw.hidden = !showDraw;
-        effectsActionBar.hidden = showDraw;
-        document.body.classList.toggle("mode-draw", showDraw);
-
-        for (const btn of tabButtons) {
-            const isActive = btn.dataset.tab === tabName;
-            btn.classList.toggle("is-active", isActive);
-            btn.setAttribute("aria-selected", String(isActive));
-        }
-
-        if (showDraw && drawer) {
-            drawer.activate();
-        }
-    }
-
-    for (const btn of tabButtons) {
-        btn.addEventListener("click", () => switchTab(btn.dataset.tab));
-    }
-
-    for (const card of effectCards) {
+        for (const card of effectCards) {
             const name = card.dataset.effect;
             const isSelected = selectedEffects.has(name);
             const isPlaying = currentEffect === name;

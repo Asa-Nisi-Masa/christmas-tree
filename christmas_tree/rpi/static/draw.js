@@ -230,6 +230,10 @@ window.createTreeDrawer = function createTreeDrawer({ showToast, onDrawStateChan
     }
 
     async function clearTree() {
+        if (flushTimer !== null) {
+            clearTimeout(flushTimer);
+            flushTimer = null;
+        }
         pixelColors.clear();
         pendingUpdates.clear();
         render();

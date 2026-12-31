@@ -1,3 +1,4 @@
+import threading
 from pathlib import Path
 
 import board
@@ -28,6 +29,7 @@ pixels.show()
 coords = {}
 light_show = None
 is_drawing = False
+pixels_lock = threading.Lock()
 if not Path(PATH_SAVE).exists():
     print(f"Couldn't find {PATH_SAVE} - server will be started for the initial coordinate capturing")
 else:
@@ -80,31 +82,33 @@ def draw():
     payload = request.get_json(silent=True) or {}
 
     if payload.get("clear"):
-        light_show.stop(clear_pixels=True)
-        is_drawing = False
+        with pixels_lock:
+            light_show.stop(clear_pixels=True)
+            is_drawing = False
         return "", 204
 
     updates = payload.get("pixels")
     if not isinstance(updates, list):
         return jsonify({"error": "pixels must be a list of [id, r, g, b]"}), 400
 
-    if light_show.is_running():
-        light_show.stop(clear_pixels=True)
+    with pixels_lock:
+        if light_show.is_running():
+            light_show.stop(clear_pixels=True)
 
-    for entry in updates:
-        if not isinstance(entry, list) or len(entry) != 4:
-            continue
-        led_id, r, g, b = entry
-        if not isinstance(led_id, int) or not (0 <= led_id < TOTAL_LEDS):
-            continue
-        pixels[led_id] = (
-            max(0, min(255, int(r))),
-            max(0, min(255, int(g))),
-            max(0, min(255, int(b))),
-        )
+        for entry in updates:
+            if not isinstance(entry, list) or len(entry) != 4:
+                continue
+            led_id, r, g, b = entry
+            if not isinstance(led_id, int) or not (0 <= led_id < TOTAL_LEDS):
+                continue
+            pixels[led_id] = (
+                max(0, min(255, int(r))),
+                max(0, min(255, int(g))),
+                max(0, min(255, int(b))),
+            )
 
-    pixels.show()
-    is_drawing = True
+        pixels.show()
+        is_drawing = True
     return "", 204
 
 
