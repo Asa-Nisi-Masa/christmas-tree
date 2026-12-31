@@ -11,7 +11,7 @@ from christmas_tree.common.settings import (
     PIXEL_BRIGHTNESS,
     TOTAL_LEDS,
 )
-from christmas_tree.common.utils import load_coordinates
+from christmas_tree.common.utils import kill_child_processes, load_coordinates
 from christmas_tree.rpi.light_show import LightShow
 
 pixels = neopixel.NeoPixel(
@@ -167,5 +167,6 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         pass
     finally:
+        kill_child_processes()
         pixels.fill((0, 0, 0))
         pixels.show()
