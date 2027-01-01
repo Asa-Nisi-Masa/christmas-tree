@@ -1430,9 +1430,51 @@ def _align_and_scale_tree(
             ids = [led_id for led_id, ok in zip(ids, keep) if ok]
             aligned = aligned[keep]
 
-    # Center horizontally at median, scale clean vertical [min, max] to [-target_half_height, +target_half_height]
-    cx = float(np.median(aligned[:, 0]))
-    cz = float(np.median(aligned[:, 2]))
+    # Center horizontally: for genuine 3D trees (>= 30 points), estimate the cone
+    # trunk axis via Huber-IRLS circle-vs-height fit so wall-backed partial-arc
+    # scans (~200 deg) don't bias (cx, cz) toward the front branches.
+    med_x = float(np.median(aligned[:, 0]))
+    med_z = float(np.median(aligned[:, 2]))
+    cx, cz = med_x, med_z
+    if len(aligned) >= 30:
+        x_q25, x_q75 = np.percentile(aligned[:, 0], [25, 75])
+        y_q25, y_med_c, y_q75 = np.percentile(aligned[:, 1], [25, 50, 75])
+        z_q25, z_q75 = np.percentile(aligned[:, 2], [25, 75])
+        iqr_x = float(x_q75 - x_q25)
+        iqr_y = max(float(y_q75 - y_q25), 1e-6)
+        iqr_z = float(z_q75 - z_q25)
+        if iqr_x > 0.15 * iqr_y and iqr_z > 0.15 * iqr_y:
+            u = aligned[:, 0] - med_x
+            v = aligned[:, 2] - med_z
+            yn = (aligned[:, 1] - y_med_c) / iqr_y
+            r_q75_c = max(float(np.percentile(np.hypot(u, v), 75)), 1e-6)
+            # Model: u^2 + v^2 ≈ 2*du*u + 2*dv*v + c0 + c1*yn + c2*yn^2
+            A = np.column_stack([2.0 * u, 2.0 * v, np.ones_like(u), yn, yn * yn])
+            b = u * u + v * v
+            w_irls = np.ones(len(u), dtype=np.float64)
+            params = None
+            for _ in range(5):
+                Aw = A * w_irls[:, None]
+                ATA = Aw.T @ A + 1e-8 * np.eye(5, dtype=np.float64)
+                try:
+                    params = np.linalg.solve(ATA, Aw.T @ b)
+                except np.linalg.LinAlgError:
+                    params = None
+                    break
+                res = np.abs(A @ params - b)
+                delta = max(float(np.median(res)) * 1.5, 0.05 * r_q75_c * r_q75_c, 1e-6)
+                w_irls = np.where(res <= delta, 1.0, delta / np.maximum(res, 1e-12))
+            if params is not None:
+                du, dv = float(params[0]), float(params[1])
+                shift = float(np.hypot(du, dv))
+                max_shift = 0.45 * r_q75_c
+                if shift > max_shift and shift > 1e-9:
+                    scale_s = max_shift / shift
+                    du *= scale_s
+                    dv *= scale_s
+                cx = med_x + du
+                cz = med_z + dv
+
     y_min, y_max = float(aligned[:, 1].min()), float(aligned[:, 1].max())
     cy = 0.5 * (y_min + y_max)
     center = np.array([cx, cy, cz], dtype=np.float64)
@@ -1538,8 +1580,31 @@ def reconstruct_3d(
     }
     points_3d: Dict[int, np.ndarray] = {}
 
+    min_parallax_rad = np.deg2rad(2.0)
+
+    def _max_parallax_angle(X_pt: np.ndarray, obs_items) -> float:
+        """Return the maximum pairwise viewing-ray angle (radians) across obs_items."""
+        if len(obs_items) < 2:
+            return 0.0
+        rays = []
+        for R, t, _, _ in obs_items:
+            cam_c = -R.T @ t
+            v = X_pt - cam_c
+            n = float(np.linalg.norm(v))
+            if n > 1e-9:
+                rays.append(v / n)
+        if len(rays) < 2:
+            return 0.0
+        min_cos = 1.0
+        for a in range(len(rays)):
+            for b in range(a + 1, len(rays)):
+                c = float(np.dot(rays[a], rays[b]))
+                if c < min_cos:
+                    min_cos = c
+        return float(np.arccos(np.clip(min_cos, -1.0, 1.0)))
+
     def _triangulate_robust(obs_list):
-        """Triangulate from obs_list = [(R, t, (xn, yn), f), ...], rejecting outlier views."""
+        """Triangulate from obs_list = [(R, t, (xn, yn), f), ...], rejecting outlier & low-parallax views."""
         max_err = reproj_threshold_px * 2.0
 
         def _score_point(X_cand):
@@ -1560,13 +1625,15 @@ def reconstruct_3d(
         if X_all is not None:
             inliers, _ = _score_point(X_all)
             if len(inliers) == len(obs_list):
-                return X_all
+                return X_all if _max_parallax_angle(X_all, inliers) >= min_parallax_rad else None
 
         if len(obs_list) == 2:
             if X_all is None:
                 return None
             inliers, _ = _score_point(X_all)
-            return X_all if len(inliers) == 2 else None
+            if len(inliers) == 2 and _max_parallax_angle(X_all, inliers) >= min_parallax_rad:
+                return X_all
+            return None
 
         # With >= 3 views, find best pairwise hypothesis and re-triangulate on all its inliers
         best_inliers = []
@@ -1574,17 +1641,27 @@ def reconstruct_3d(
         n_obs = len(obs_list)
         for a in range(n_obs):
             for b in range(a + 1, n_obs):
-                X_pair = _triangulate_point_dlt([(obs_list[a][0], obs_list[a][1], obs_list[a][2]), (obs_list[b][0], obs_list[b][1], obs_list[b][2])])
+                X_pair = _triangulate_point_dlt(
+                    [
+                        (obs_list[a][0], obs_list[a][1], obs_list[a][2]),
+                        (obs_list[b][0], obs_list[b][1], obs_list[b][2]),
+                    ]
+                )
                 if X_pair is None:
                     continue
                 inliers, err_sum = _score_point(X_pair)
-                if len(inliers) > len(best_inliers) or (len(inliers) == len(best_inliers) and err_sum < best_err):
+                if len(inliers) > len(best_inliers) or (
+                    len(inliers) == len(best_inliers) and err_sum < best_err
+                ):
                     best_inliers = inliers
                     best_err = err_sum
 
         if len(best_inliers) < 2:
             return None
-        return _triangulate_point_dlt([(R, t, uv) for R, t, uv, _ in best_inliers])
+        X_ref = _triangulate_point_dlt([(R, t, uv) for R, t, uv, _ in best_inliers])
+        if X_ref is None or _max_parallax_angle(X_ref, best_inliers) < min_parallax_rad:
+            return None
+        return X_ref
 
     def _triangulate_all_visible() -> None:
         all_leds = set()
@@ -1664,15 +1741,137 @@ def reconstruct_3d(
                 obs_2d_list.append((xn, yn))
 
     if obs_2d_list:
-        huber_norm = (reproj_threshold_px * 0.5) / float(np.mean([focals[v] for v in reg_view_order]))
+        cam_idx_arr = np.array(cam_idx_list, dtype=np.int32)
+        pt_idx_arr = np.array(pt_idx_list, dtype=np.int32)
+        obs_2d_arr = np.array(obs_2d_list, dtype=np.float64)
+        mean_f = float(np.mean([focals[v] for v in reg_view_order]))
+        huber_norm = (reproj_threshold_px * 0.5) / mean_f
         poses_list, X_arr = _bundle_adjustment(
             poses_list,
             X_arr,
-            np.array(cam_idx_list, dtype=np.int32),
-            np.array(pt_idx_list, dtype=np.int32),
-            np.array(obs_2d_list, dtype=np.float64),
+            cam_idx_arr,
+            pt_idx_arr,
+            obs_2d_arr,
             huber_delta=huber_norm,
         )
+
+        # Shared focal-length auto-calibration when camera focal length is unknown
+        # (phone lenses vary from ~0.70 to ~1.10 * max(W, H)). Only runs with >= 3
+        # views and >= 60 observations, and only accepts a new scale if it reduces
+        # pixel-space Huber reprojection error by >= 3%.
+        if (
+            len(reg_view_order) >= 3
+            and len(obs_2d_arr) >= 60
+            and all(views[v].focal_length is None for v in reg_view_order)
+        ):
+            obs_focals = np.array([focals[reg_view_order[c]] for c in cam_idx_arr], dtype=np.float64)
+
+            def _pixel_huber_cost(p_list, X_pts, f_scale: float) -> float:
+                R_a = np.array([R for R, _ in p_list])
+                t_a = np.array([t for _, t in p_list])
+                Xc = np.einsum("kij,kj->ki", R_a[cam_idx_arr], X_pts[pt_idx_arr]) + t_a[cam_idx_arr]
+                if np.any(Xc[:, 2] <= 1e-4):
+                    return float("inf")
+                scaled_obs = obs_2d_arr / f_scale
+                ru = Xc[:, 0] / Xc[:, 2] - scaled_obs[:, 0]
+                rv = Xc[:, 1] / Xc[:, 2] - scaled_obs[:, 1]
+                err_px = np.hypot(ru, rv) * (obs_focals * f_scale)
+                d = reproj_threshold_px * 0.5
+                huber = np.where(err_px <= d, 0.5 * err_px * err_px, d * (err_px - 0.5 * d))
+                return float(np.mean(huber))
+
+            base_cost = _pixel_huber_cost(poses_list, X_arr, 1.0)
+            best_scale = 1.0
+            best_cost = base_cost
+            best_sol = (poses_list, X_arr)
+
+            for f_scale in (0.85, 0.92, 1.08, 1.18, 1.30):
+                cand_poses, cand_X = _bundle_adjustment(
+                    poses_list,
+                    X_arr,
+                    cam_idx_arr,
+                    pt_idx_arr,
+                    obs_2d_arr / f_scale,
+                    huber_delta=huber_norm / f_scale,
+                    max_iters=15,
+                )
+                c_cost = _pixel_huber_cost(cand_poses, cand_X, f_scale)
+                if c_cost < best_cost:
+                    best_cost = c_cost
+                    best_scale = f_scale
+                    best_sol = (cand_poses, cand_X)
+
+            if best_scale != 1.0 and best_cost < 0.97 * base_cost:
+                poses_list, X_arr = _bundle_adjustment(
+                    best_sol[0],
+                    best_sol[1],
+                    cam_idx_arr,
+                    pt_idx_arr,
+                    obs_2d_arr / best_scale,
+                    huber_delta=huber_norm / best_scale,
+                    max_iters=15,
+                )
+                for v_idx in range(num_views_total):
+                    focals[v_idx] *= best_scale
+                    norm_views[v_idx] = {
+                        lid: (xn / best_scale, yn / best_scale) for lid, (xn, yn) in norm_views[v_idx].items()
+                    }
+                for slot_c, v_idx in enumerate(reg_view_order):
+                    registered_poses[v_idx] = poses_list[slot_c]
+                for slot_p, led_id in enumerate(led_order):
+                    points_3d[led_id] = X_arr[slot_p]
+
+                # Retry any views that failed PnP under the uncalibrated focal length
+                newly_added = False
+                for v_idx in sorted(failed_views):
+                    shared_ids = [k for k in norm_views[v_idx] if k in points_3d]
+                    if len(shared_ids) < 6:
+                        continue
+                    pts3d_arr = np.array([points_3d[k] for k in shared_ids], dtype=np.float64)
+                    pts2d_arr = np.array([norm_views[v_idx][k] for k in shared_ids], dtype=np.float64)
+                    thresh_norm = (reproj_threshold_px * 1.5) / focals[v_idx]
+                    pnp_res = _estimate_pnp_ransac(pts3d_arr, pts2d_arr, thresh_norm, rng)
+                    if pnp_res is not None:
+                        registered_poses[v_idx] = (pnp_res[0], pnp_res[1])
+                        newly_added = True
+
+                if newly_added:
+                    _triangulate_all_visible()
+                    reg_view_order = sorted(registered_poses.keys())
+                    view_to_slot = {v_idx: slot for slot, v_idx in enumerate(reg_view_order)}
+                    poses_list = [registered_poses[v_idx] for v_idx in reg_view_order]
+                    led_order = sorted(points_3d.keys())
+                    led_to_slot = {led_id: slot for slot, led_id in enumerate(led_order)}
+                    X_arr = np.array([points_3d[led_id] for led_id in led_order], dtype=np.float64)
+                    c_list, p_list_idx, o_list = [], [], []
+                    for v_idx in reg_view_order:
+                        R, t = registered_poses[v_idx]
+                        f = focals[v_idx]
+                        sc = view_to_slot[v_idx]
+                        for lid, (xn, yn) in norm_views[v_idx].items():
+                            if lid not in led_to_slot:
+                                continue
+                            Xc = R @ points_3d[lid] + t
+                            if Xc[2] <= 1e-4:
+                                continue
+                            if float(np.hypot(Xc[0] / Xc[2] - xn, Xc[1] / Xc[2] - yn)) * f <= reproj_threshold_px * 3.0:
+                                c_list.append(sc)
+                                p_list_idx.append(led_to_slot[lid])
+                                o_list.append((xn, yn))
+                    if o_list:
+                        huber_new = (reproj_threshold_px * 0.5) / float(
+                            np.mean([focals[v] for v in reg_view_order])
+                        )
+                        poses_list, X_arr = _bundle_adjustment(
+                            poses_list,
+                            X_arr,
+                            np.array(c_list, dtype=np.int32),
+                            np.array(p_list_idx, dtype=np.int32),
+                            np.array(o_list, dtype=np.float64),
+                            huber_delta=huber_new,
+                            max_iters=20,
+                        )
+
         for slot_c, v_idx in enumerate(reg_view_order):
             registered_poses[v_idx] = poses_list[slot_c]
         for slot_p, led_id in enumerate(led_order):
@@ -1695,7 +1894,7 @@ def reconstruct_3d(
                 if X_recovered is not None:
                     points_3d[led_id] = X_recovered
 
-    # Step 4: Final outlier filtering & reprojection error metrics
+    # Step 4: Final outlier filtering (reprojection + minimum parallax) & error metrics
     final_points: Dict[int, np.ndarray] = {}
     per_led_views: Dict[int, int] = {}
     all_errors_px: List[float] = []
@@ -1703,6 +1902,7 @@ def reconstruct_3d(
     for led_id in sorted(points_3d.keys()):
         X_pt = points_3d[led_id]
         led_errs = []
+        inlier_obs = []
         for slot_c, v_idx in enumerate(reg_view_order):
             if led_id not in norm_views[v_idx]:
                 continue
@@ -1714,7 +1914,8 @@ def reconstruct_3d(
             err_px = float(np.hypot(Xc[0] / Xc[2] - xn, Xc[1] / Xc[2] - yn)) * focals[v_idx]
             if err_px <= reproj_threshold_px:
                 led_errs.append(err_px)
-        if len(led_errs) >= 2:
+                inlier_obs.append((R, t, (xn, yn), focals[v_idx]))
+        if len(led_errs) >= 2 and _max_parallax_angle(X_pt, inlier_obs) >= min_parallax_rad:
             final_points[led_id] = X_pt
             per_led_views[led_id] = len(led_errs)
             all_errors_px.extend(led_errs)

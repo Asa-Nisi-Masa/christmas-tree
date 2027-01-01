@@ -1,3 +1,4 @@
+import math
 import time
 
 import numpy as np
@@ -7,55 +8,41 @@ from christmas_tree.common.utils import effect, random_color
 
 @effect(name="Rotating ring")
 def rotating_ring(pixels, coords):
-    width = 0.07
-    theta = 0.08
+    ys = np.array([p[1] for p in coords.values()], dtype=np.float64)
+    y_span = max(float(ys.max() - ys.min()), 0.5)
+    width = 0.04 * y_span
+    omega = 2.2  # rad/s
     color = random_color()
 
     if np.random.uniform() > 0.5:
-        axis = np.array([0.9, -0.7, -0.7])
+        axis = np.array([0.9, -0.7, -0.7], dtype=np.float64)
     else:
-        axis = np.array([0.15, -0.37, -0.37])
+        axis = np.array([0.15, -0.37, -0.37], dtype=np.float64)
+    axis /= np.linalg.norm(axis)
 
-    axis = axis / np.linalg.norm(axis)
-
-    def Rx(theta):
-        return np.array(
-            [
-                [1, 0, 0],
-                [0, np.cos(theta), -np.sin(theta)],
-                [0, np.sin(theta), np.cos(theta)],
-            ]
-        )
-
-    def Ry(theta):
-        return np.array(
-            [
-                [np.cos(theta), 0, -np.sin(theta)],
-                [0, 1, 0],
-                [np.sin(theta), 0, np.cos(theta)],
-            ]
-        )
-
-    def Rz(theta):
-        return np.array(
-            [
-                [np.cos(theta), -np.sin(theta), 0],
-                [np.sin(theta), np.cos(theta), 0],
-                [0, 0, 1],
-            ]
-        )
-
-    rx = Rx(theta)
-    ry = Ry(theta)
-    rz = Rz(theta)
-
+    last = time.time()
     while True:
-        axis = rz.dot(ry.dot(rx.dot(axis)))
+        now = time.time()
+        dt = min(now - last, 0.1)
+        last = now
+
+        theta = omega * dt
+        c, s = math.cos(theta), math.sin(theta)
+        # Incremental Rx -> Ry -> Rz rotation
+        x0, y0, z0 = float(axis[0]), float(axis[1]), float(axis[2])
+        y1, z1 = c * y0 - s * z0, s * y0 + c * z0
+        x2, z2 = c * x0 + s * z1, -s * x0 + c * z1
+        x3, y3 = c * x2 - s * y1, s * x2 + c * y1
+        norm = math.sqrt(x3 * x3 + y3 * y3 + z2 * z2)
+        if norm > 1e-9:
+            ax, ay, az = x3 / norm, y3 / norm, z2 / norm
+        else:
+            ax, ay, az = x0, y0, z0
+        axis[0], axis[1], axis[2] = ax, ay, az
+
         for i in coords:
             x, y, z = coords[i]
-            dot = np.array([x, y, z]).dot(axis)
-
-            if abs(dot) < width:
+            if abs(ax * x + ay * y + az * z) < width:
                 pixels[i] = color
             else:
                 pixels[i] = (0, 0, 0)

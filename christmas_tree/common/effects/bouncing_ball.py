@@ -9,13 +9,14 @@ from christmas_tree.common.utils import decayed_color, effect, random_color
 def bouncing_ball(pixels, coords):
     gravity = 2.2
     restitution = 0.82
-    size = 0.3
     decay = 1.3
 
     xs, ys, zs = np.array(list(coords.values())).T
     y_min, y_max = float(ys.min()), float(ys.max())
     lower_half = ys < 0.5 * (y_min + y_max)
     base_radius = float(np.percentile(np.hypot(xs, zs)[lower_half], 90)) if np.any(lower_half) else 0.5
+    size = min(0.28, max(0.18, 0.48 * base_radius))
+    size_sq = size * size
     floor = y_min + 0.05
 
     def _radius_at(y):
@@ -54,10 +55,10 @@ def bouncing_ball(pixels, coords):
                 velocity -= 1.9 * outward * normal
             position[0], position[2] = normal[0] * allowed, normal[2] * allowed
 
-        bx, by, bz = position
+        bx, by, bz = float(position[0]), float(position[1]), float(position[2])
         for i in coords:
             x, y, z = coords[i]
-            if (x - bx) ** 2 + (y - by) ** 2 + (z - bz) ** 2 < size**2:
+            if (x - bx) ** 2 + (y - by) ** 2 + (z - bz) ** 2 < size_sq:
                 pixels[i] = color
             else:
                 pixels[i] = decayed_color(pixels[i], decay)

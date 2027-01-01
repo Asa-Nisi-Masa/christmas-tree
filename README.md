@@ -64,9 +64,33 @@ otherwise the data signal has no reference, if that does not work for you try th
 
 ## 3D Coordinate Capturing and Calculation
 
-To display effects on the Christmas tree, we need to compute/approximate the 3D coordinates of each LED. The idea is to capture an image of each LED from different angles. The more angles, the better the approximation.
+There are two ways to map the 3D coordinates of your LEDs:
 
-### Theory
+1. **Smartphone Web Scanner (Recommended)** — handheld, arbitrary viewpoints right from your phone browser (`Scan` tab). No laptop webcam or rotating the tree required.
+2. **Legacy Laptop Webcam Method** — rotating the tree in 45° steps in front of a fixed webcam.
+
+### Smartphone Web Scanner (Recommended)
+
+Modern mobile browsers require HTTPS for rear-camera access (`getUserMedia`). Generate a local self-signed certificate once on the Raspberry Pi from the repo root:
+
+```bash
+./setup_https.sh
+```
+
+Restart the server (`sudo systemctl restart christmas-tree`, or `sudo python3 -m christmas_tree.rpi.server`) and open `https://<pi-ip>:5000/` on your phone (accept the self-signed certificate warning once).
+
+Open the **Scan** tab:
+1. Point your phone at the tree and tap **Scan View**. The tree flashes a fast **zero-blue RG 2-Bit `(14, 9)` Extended Hamming** pattern (~16 frames, ~3.5 seconds for 500 LEDs) and decodes LED positions directly in the browser with per-frame handheld stabilization.
+2. Tap **Keep View**, walk around to a different angle, and repeat for **3–5 viewpoints** around the tree.
+3. Tap **Preview 3D Map** to inspect the pure-NumPy Structure-from-Motion reconstruction (with automatic trunk-axis centering, focal-length calibration, and 3D outlier filtering), then **Save & Activate**.
+   - Any existing `coordinates.csv` on the Pi is automatically backed up to `coordinates.backup.YYYYMMDD_HHMMSS.csv` before saving and hot-reloading.
+   - Coordinates are canonically aligned (`+y` up, trunk centered at `x=0, z=0`) with vertical height scaled to `y ∈ [-1, 1]` and true 1:1 physical horizontal proportions.
+
+*(Tip: append `?debug=1` to the URL to reveal the Remote Lab auto-capture toggle for scripted experiments.)*
+
+### Legacy Laptop Webcam Method
+
+#### Theory
 
 To get a good approximation of the LED coordinates we repeat the image capturing from multiple angles. If, for each LED, we
 capture the LED from `N` different angles, and measure where in each frame the LED appears, we can approximate the LED's

@@ -37,8 +37,13 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
     const brightnessValue = document.getElementById("scan-brightness-value");
     const settleSlider = document.getElementById("scan-settle-slider");
     const settleValue = document.getElementById("scan-settle-value");
+    const remoteRow = document.getElementById("scan-remote-row");
     const remoteToggle = document.getElementById("scan-remote-toggle");
     const remoteStatusEl = document.getElementById("scan-remote-status");
+    const debugLabEnabled = new URLSearchParams(window.location.search).get("debug") === "1";
+    if (remoteRow && debugLabEnabled) {
+        remoteRow.hidden = false;
+    }
 
     const offscreen = document.createElement("canvas");
     const offCtx = offscreen.getContext("2d", { willReadFrequently: true });

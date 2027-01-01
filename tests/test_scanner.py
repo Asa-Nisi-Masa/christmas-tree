@@ -584,3 +584,104 @@ def test_align_and_scale_tree_filters_spatial_outliers_and_scales_exact_minmax()
     assert np.isclose(arr[:, 1].max(), 1.0, atol=1e-6)
     # Real tree proportions preserved (not squashed into a thin vertical strip)
     assert np.percentile(np.hypot(arr[:, 0], arr[:, 2]), 75) > 0.3
+
+
+def test_align_and_scale_tree_recovers_trunk_axis_on_wall_backed_partial_arc():
+    """On a 200-deg wall-backed cone, trunk-axis Huber-IRLS centering avoids forward median bias."""
+    from christmas_tree.common.scanner import _align_and_scale_tree
+
+    rng = np.random.default_rng(77)
+    pts_3d = {}
+    # Front 200-degree arc (z > -0.17*r) around true trunk at (x=0, z=0)
+    for i in range(250):
+        y = rng.uniform(-0.9, 0.9)
+        r = 0.55 * (1.0 - (y + 0.9) / 1.9) + 0.05
+        theta = rng.uniform(-np.deg2rad(10.0), np.deg2rad(190.0))  # front semicircle + 20 deg
+        # Camera +Y is down, so negate y
+        pts_3d[i] = np.array([r * np.cos(theta), -y, r * np.sin(theta)], dtype=np.float64)
+
+    # Raw median(z) is strongly biased forward (> +0.12)
+    raw_z_med = float(np.median([p[2] for p in pts_3d.values()]))
+    assert raw_z_med > 0.12
+
+    poses = [(np.eye(3, dtype=np.float64), np.array([0.0, 0.0, 3.0]))]
+    coords_out, _ = _align_and_scale_tree(pts_3d, poses, target_half_height=1.0)
+    # After trunk-axis alignment, points at the same height y should sit on a circle centered near (0, 0)
+    # Check using the bottom half of the tree where radius is large
+    bottom = np.array([p for p in coords_out.values() if p[1] < -0.2])
+    # Fit exact circle to bottom points' (x, z) vs y to measure residual center offset
+    # Even simpler: check the max x-extent vs z-extent: true front point has z ≈ +max_x
+    r_est = np.hypot(bottom[:, 0], bottom[:, 2])
+    # True radii for bottom points (y in [-1, -0.2]) are well-centered when std(r - linear(y)) is tiny
+    # Compare against true trunk offset by checking where (0, 0, 0) mapped:
+    # Since camera 0 was at (0, 0, -3) in world -> +z in aligned frame, check cam_pos[0] x/z offset:
+    _, cam_pos = _align_and_scale_tree(pts_3d, poses, target_half_height=1.0)
+    # Camera was directly on the true trunk's z-axis (x=0), so aligned cam_pos[0][0] should be ~0,
+    # and the distance from (0, 0) to the true trunk (originally at 0) is |aligned_origin_z| < 0.04.
+    # Verify via a reference point placed right at the trunk top (y=+0.95, x=0, z=0):
+    pts_with_tip = dict(pts_3d)
+    pts_with_tip[999] = np.array([0.0, -0.95, 0.0], dtype=np.float64)
+    coords_tip, _ = _align_and_scale_tree(pts_with_tip, poses, target_half_height=1.0)
+    tip_x, _, tip_z = coords_tip[999]
+    assert abs(tip_x) < 0.04
+    assert abs(tip_z) < 0.04
+
+
+def test_reconstruct_3d_rejects_narrow_parallax_triangulations():
+    gt_points = _make_synthetic_cone_tree(n_leds=160, seed=17)
+    rng = np.random.default_rng(18)
+
+    # Two near-identical viewpoints (0.6 deg apart) plus two wide-baseline views
+    angles = [0.0, 0.6, 75.0, 165.0]
+    views = []
+    for a in angles:
+        rad = np.deg2rad(a)
+        views.append(
+            _simulate_view(
+                gt_points,
+                np.array([3.0 * np.sin(rad), 0.0, 3.0 * np.cos(rad)]),
+                np.zeros(3),
+                noise_px=0.5,
+                rng=rng,
+            )
+        )
+
+    # Remove LED 0 from the two wide-baseline views so it is ONLY seen by the 0.6-deg pair
+    views[2].points.pop(0, None)
+    views[3].points.pop(0, None)
+
+    res = reconstruct_3d(views, reproj_threshold_px=6.0, seed=2)
+    assert 0 not in res.coords
+    assert len(res.coords) >= 150
+
+
+def test_reconstruct_3d_auto_calibrates_unknown_focal_length():
+    """When focal_length=None and true phone lens is 1.04*max(W,H) (vs 0.80 default), auto-calibration recovers 3D."""
+    gt_points = _make_synthetic_cone_tree(n_leds=300, seed=55)
+    rng = np.random.default_rng(56)
+    true_f = 1.04 * 640.0  # 28mm-eq / slightly cropped phone lens
+
+    views = []
+    for a in (0.0, 75.0, 165.0, 255.0):
+        rad = np.deg2rad(a)
+        v = _simulate_view(
+            gt_points,
+            np.array([3.2 * np.sin(rad), rng.uniform(-0.1, 0.1), 3.2 * np.cos(rad)]),
+            np.zeros(3),
+            focal_length=true_f,
+            occlusion_rate=0.25,
+            noise_px=0.5,
+            rng=rng,
+        )
+        # Hide true focal length as happens in real phone scans
+        views.append(CameraView(width=v.width, height=v.height, points=v.points, focal_length=None))
+
+    res = reconstruct_3d(views, reproj_threshold_px=6.0, seed=3)
+    assert res.num_views_used == 4
+    assert len(res.coords) >= 240
+    assert res.median_reprojection_error_px < 1.2
+
+    common = sorted(res.coords.keys())
+    est_arr = np.array([res.coords[i] for i in common])
+    gt_arr = np.array([gt_points[i] for i in common])
+    assert _procrustes_rmse(est_arr, gt_arr) < 0.03

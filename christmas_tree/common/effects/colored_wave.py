@@ -1,3 +1,4 @@
+import math
 import time
 
 import numpy as np
@@ -7,34 +8,36 @@ from christmas_tree.common.utils import effect, mix
 
 @effect(name="Colored wave")
 def colored_wave(pixels, coords):
-    v = 0.5
     red = (255, 0, 0)
     green = (0, 255, 0)
     blue = (0, 0, 255)
 
-    wave_p_start = np.array([-1, -1, 0])
-    wave_p_start = wave_p_start / np.linalg.norm(wave_p_start)
+    pts = np.array(list(coords.values()), dtype=np.float64)
+    wave_dir = np.array([-1.0, -1.0, 0.0], dtype=np.float64)
+    wave_dir /= np.linalg.norm(wave_dir)
+    proj = pts @ wave_dir
+    span = max(float(proj.max() - proj.min()), 0.5)
+
+    # ~1.25 full rainbow cycles across the tree's diagonal span
+    spatial_k = (1.25 / span) * 2.0 * math.pi
+    angular_v = 0.45 * 2.0 * math.pi
+    wx, wy, wz = float(wave_dir[0]), float(wave_dir[1]), float(wave_dir[2])
 
     start = time.time()
     while True:
-        t = time.time() - start
+        phase = angular_v * (time.time() - start)
         for i in coords:
             x, y, z = coords[i]
-            r = np.array([x, y, z]) + 1e-5
+            F = math.sin(spatial_k * (wx * x + wy * y + wz * z) - phase)
 
-            F = np.sin(0.3 * 2 * np.pi * (r.dot(wave_p_start) - v * t))
-
-            if F < -1 / 3:
-                u = F * 1.5 + 1.5
-                color = mix(red, green, u)
-            elif F < 1 / 3:
-                u = F * 1.5 + 0.5
-                color = mix(green, blue, u)
+            if F < -1.0 / 3.0:
+                color = mix(red, green, F * 1.5 + 1.5)
+            elif F < 1.0 / 3.0:
+                color = mix(green, blue, F * 1.5 + 0.5)
             else:
-                u = F * 1.5 - 0.5
-                color = mix(blue, red, u)
+                color = mix(blue, red, F * 1.5 - 0.5)
 
             pixels[i] = color
 
         pixels.show()
-        time.sleep(0.001)
+        time.sleep(0.01)

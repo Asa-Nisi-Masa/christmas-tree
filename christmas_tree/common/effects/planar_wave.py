@@ -2,42 +2,53 @@ import time
 
 import numpy as np
 
-from christmas_tree.common.utils import decayed_color, effect
+from christmas_tree.common.utils import decayed_color, effect, random_color
 
 
 @effect(name="Planar wave")
 def planar_wave(pixels, coords):
-    def _construct_wave():
-        wave_p_start = np.random.randn(3)
-        wave_p_start = wave_p_start / np.linalg.norm(wave_p_start)
-        dp = -0.05 * wave_p_start
+    pts = np.array(list(coords.values()), dtype=np.float64)
 
-        return wave_p_start, dp
+    def _construct_wave():
+        normal = np.random.randn(3)
+        norm = float(np.linalg.norm(normal))
+        normal = normal / norm if norm > 1e-8 else np.array([0.0, 1.0, 0.0])
+        proj = pts @ normal
+        p_min, p_max = float(proj.min()), float(proj.max())
+        span = max(p_max - p_min, 0.2)
+        wave_width = 0.06 * span
+        speed = 0.65 * span
+        return (
+            float(normal[0]),
+            float(normal[1]),
+            float(normal[2]),
+            p_min - wave_width,
+            p_max + wave_width,
+            wave_width,
+            speed,
+            random_color(),
+        )
 
     decay = 1.5
-    wave_width = 0.05
-
-    wave_p_start, dp = _construct_wave()
-    wave_p = wave_p_start.copy()
-    color = tuple(np.random.randint(0, 256, 3))
+    nx, ny, nz, pos, end_pos, wave_width, speed, color = _construct_wave()
+    last = time.time()
 
     while True:
-        wave_p_norm = np.linalg.norm(wave_p)
+        now = time.time()
+        dt = min(now - last, 0.1)
+        last = now
+
         for i in coords:
             x, y, z = coords[i]
-            r = np.array([x, y, z])
-            proj_r_onto_p = wave_p.dot(r) / wave_p_norm
-
-            if abs(proj_r_onto_p - wave_p_norm) <= wave_width:
+            proj_val = nx * x + ny * y + nz * z
+            if abs(proj_val - pos) <= wave_width:
                 pixels[i] = color
             else:
                 pixels[i] = decayed_color(pixels[i], decay)
 
         pixels.show()
-        wave_p += dp
+        pos += speed * dt
         time.sleep(0.01)
 
-        if np.linalg.norm(wave_p - wave_p_start) > 2:
-            wave_p_start, dp = _construct_wave()
-            wave_p = wave_p_start.copy()
-            color = tuple(np.random.randint(0, 256, 3))
+        if pos > end_pos:
+            nx, ny, nz, pos, end_pos, wave_width, speed, color = _construct_wave()
