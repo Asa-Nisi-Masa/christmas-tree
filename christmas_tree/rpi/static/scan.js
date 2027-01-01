@@ -34,6 +34,8 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
     const brightnessValue = document.getElementById("scan-brightness-value");
     const settleSlider = document.getElementById("scan-settle-slider");
     const settleValue = document.getElementById("scan-settle-value");
+    const remoteToggle = document.getElementById("scan-remote-toggle");
+    const remoteStatusEl = document.getElementById("scan-remote-status");
 
     const offscreen = document.createElement("canvas");
     const offCtx = offscreen.getContext("2d", { willReadFrequently: true });
@@ -43,6 +45,8 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
     let configMode = null;
     let isScanning = false;
     let isReconstructing = false;
+    let remotePollTimer = null;
+    let wakeLock = null;
     let pendingView = null;
     let savedViews = [];
     let nextViewNum = 1;
@@ -1096,6 +1100,213 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
         settleValue.textContent = `${settleSlider.value}ms`;
     });
 
+    async function requestWakeLock() {
+        if (!("wakeLock" in navigator)) return;
+        try {
+            wakeLock = await navigator.wakeLock.request("screen");
+        } catch (_) {
+            wakeLock = null;
+        }
+    }
+
+    function releaseWakeLock() {
+        if (wakeLock) {
+            wakeLock.release().catch(() => {});
+            wakeLock = null;
+        }
+    }
+
+    function canvasToBlob(canvas, format, quality) {
+        return new Promise((resolve, reject) => {
+            canvas.toBlob(
+                (blob) => {
+                    if (blob) resolve(blob);
+                    else reject(new Error("canvas.toBlob returned null"));
+                },
+                format,
+                quality
+            );
+        });
+    }
+
+    async function executeRemoteRecipe(cmd) {
+        if (isScanning) return;
+        if (!stream || video.videoWidth === 0) {
+            await startCamera();
+            if (!stream || video.videoWidth === 0) {
+                await fetch(`/scan/debug/finish/${encodeURIComponent(cmd.run_id)}`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ status: "error", error: "camera not ready" }),
+                }).catch(() => {});
+                return;
+            }
+        }
+
+        isScanning = true;
+        captureBtn.disabled = true;
+        const runId = cmd.run_id;
+        const steps = Array.isArray(cmd.steps) ? cmd.steps : [];
+        const settleMs = Number(cmd.settle_ms ?? 130);
+        const warmupMs = Number(cmd.warmup_ms ?? 320);
+        const maxDim = Number(cmd.max_dim ?? MAX_CAPTURE_DIM);
+        const format = cmd.format || "image/jpeg";
+        const quality = Number(cmd.quality ?? 0.92);
+        const turnOff = cmd.turn_off !== false;
+
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        const scale = Math.min(1, maxDim / Math.max(vw, vh));
+        const capW = Math.round(vw * scale);
+        const capH = Math.round(vh * scale);
+        offscreen.width = capW;
+        offscreen.height = capH;
+
+        const captured = [];
+        const timings = [];
+        const tStart = performance.now();
+
+        try {
+            for (let i = 0; i < steps.length; i++) {
+                const step = steps[i];
+                const label = step.label || `step_${String(i).padStart(3, "0")}`;
+                const msg = `Remote Lab [${runId}]: capture ${i + 1}/${steps.length} (${label})`;
+                setBanner(msg);
+                if (remoteStatusEl) remoteStatusEl.textContent = msg;
+
+                const tPat0 = performance.now();
+                if (step.pattern) {
+                    await sendPattern(step.pattern);
+                }
+                const tPat1 = performance.now();
+                const waitMs = step.settle_ms != null ? Number(step.settle_ms) : i === 0 ? warmupMs : settleMs;
+                await sleep(waitMs);
+                await waitForFreshVideoFrame();
+                offCtx.drawImage(video, 0, 0, capW, capH);
+                const tCap = performance.now();
+                const blob = await canvasToBlob(offscreen, format, quality);
+                captured.push({ index: i, label, blob });
+                timings.push({
+                    index: i,
+                    label,
+                    pattern_ms: Math.round(tPat1 - tPat0),
+                    capture_t_ms: Math.round(tCap - tStart),
+                    bytes: blob.size,
+                });
+            }
+
+            if (turnOff) {
+                await sendPattern({ kind: "off" }).catch(() => {});
+            }
+
+            for (let i = 0; i < captured.length; i++) {
+                const item = captured[i];
+                const msg = `Remote Lab [${runId}]: upload ${i + 1}/${captured.length}`;
+                setBanner(msg);
+                if (remoteStatusEl) remoteStatusEl.textContent = msg;
+                const fname = `${String(item.index).padStart(3, "0")}_${item.label}`;
+                const res = await fetch(
+                    `/scan/debug/frame/${encodeURIComponent(runId)}/${encodeURIComponent(fname)}`,
+                    {
+                        method: "POST",
+                        headers: { "Content-Type": format },
+                        body: item.blob,
+                    }
+                );
+                if (!res.ok) {
+                    throw new Error(`Upload failed for ${fname}: HTTP ${res.status}`);
+                }
+            }
+
+            const videoTrack = stream.getVideoTracks()[0];
+            const cameraSettings = videoTrack && videoTrack.getSettings ? videoTrack.getSettings() : {};
+            await fetch(`/scan/debug/finish/${encodeURIComponent(runId)}`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    status: "done",
+                    run_id: runId,
+                    width: capW,
+                    height: capH,
+                    video_width: vw,
+                    video_height: vh,
+                    format,
+                    quality,
+                    settle_ms: settleMs,
+                    warmup_ms: warmupMs,
+                    camera_settings: cameraSettings,
+                    steps,
+                    timings,
+                }),
+            });
+
+            setBanner(`Remote Lab [${runId}]: done (${captured.length} frames)`);
+            if (remoteStatusEl) remoteStatusEl.textContent = `Connected — last run ${runId} (${captured.length} frames)`;
+        } catch (err) {
+            await sendPattern({ kind: "off" }).catch(() => {});
+            await fetch(`/scan/debug/finish/${encodeURIComponent(runId)}`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ status: "error", error: String(err.message || err) }),
+            }).catch(() => {});
+            setBanner(`Remote Lab error: ${err.message}`);
+            if (remoteStatusEl) remoteStatusEl.textContent = `Error: ${err.message}`;
+        } finally {
+            isScanning = false;
+            captureBtn.disabled = !stream;
+        }
+    }
+
+    async function pollRemoteCommand() {
+        if (!remoteToggle || !remoteToggle.checked || isScanning) return;
+        try {
+            const res = await fetch("/scan/debug/command", { cache: "no-store" });
+            if (!res.ok) return;
+            const data = await res.json();
+            if (data && data.command) {
+                await executeRemoteRecipe(data.command);
+            }
+        } catch (_) {
+            // Transient network hiccup; next tick will retry
+        }
+    }
+
+    function startRemoteLab() {
+        stopRemoteLab();
+        requestWakeLock();
+        if (remoteStatusEl) remoteStatusEl.textContent = "Connected — waiting for trigger...";
+        pollRemoteCommand();
+        remotePollTimer = setInterval(pollRemoteCommand, 1000);
+    }
+
+    function stopRemoteLab() {
+        if (remotePollTimer) {
+            clearInterval(remotePollTimer);
+            remotePollTimer = null;
+        }
+        releaseWakeLock();
+        if (remoteStatusEl && (!remoteToggle || !remoteToggle.checked)) {
+            remoteStatusEl.textContent = "Off";
+        }
+    }
+
+    if (remoteToggle) {
+        remoteToggle.addEventListener("change", () => {
+            if (remoteToggle.checked) {
+                startCamera().then(startRemoteLab);
+            } else {
+                stopRemoteLab();
+                setBanner("");
+            }
+        });
+    }
+
+    document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible" && remoteToggle && remoteToggle.checked) {
+            requestWakeLock();
+        }
+    });
+
     window.addEventListener("resize", () => {
         if (previewCoords && !previewCard.hidden) renderPreview();
     });
@@ -1106,6 +1317,8 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
             startCamera();
         },
         deactivate() {
+            if (remoteToggle) remoteToggle.checked = false;
+            stopRemoteLab();
             stopCamera();
         },
     };

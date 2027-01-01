@@ -1,13 +1,17 @@
 from dataclasses import dataclass, field
+import io
+import json
 import os
+import re
 import shutil
+import tarfile
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import board
 import neopixel
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, Response, jsonify, render_template, request, send_file
 
 from christmas_tree.common import effect_registry
 from christmas_tree.common.scanner import (
@@ -48,6 +52,10 @@ class ServerState:
     pixels: object
     coords: Dict[int, Tuple[float, float, float]] = field(default_factory=dict)
     light_show: Optional[LightShow] = None
+    debug_pending_cmd: Optional[Dict[str, Any]] = None
+    debug_last_poll_ts: float = 0.0
+    debug_runs: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    debug_dir: Path = field(default_factory=lambda: Path("debug_scans"))
 
     def set_coords(self, new_coords: Dict[int, Tuple[float, float, float]]) -> None:
         self.coords = dict(new_coords)
@@ -255,7 +263,36 @@ def scan_pattern():
         _set_all_pixels(get_rgb_pattern_colors(TOTAL_LEDS, bits, value, brightness))
         return "", 204
 
-    return jsonify({"error": "kind must be 'off', 'on', 'bit', or 'rgb_bit'"}), 400
+    if kind == "leds":
+        colors = [color_off] * TOTAL_LEDS
+        raw_colors = payload.get("colors")
+        raw_ids = payload.get("ids")
+        if isinstance(raw_colors, list):
+            for entry in raw_colors:
+                if not isinstance(entry, list) or len(entry) != 4:
+                    continue
+                led_id, r, g, b = entry
+                if isinstance(led_id, int) and not isinstance(led_id, bool) and 0 <= led_id < TOTAL_LEDS:
+                    colors[led_id] = (
+                        max(0, min(255, int(r))),
+                        max(0, min(255, int(g))),
+                        max(0, min(255, int(b))),
+                    )
+        elif isinstance(raw_ids, list):
+            raw_col = payload.get("color")
+            if isinstance(raw_col, list) and len(raw_col) == 3:
+                col = tuple(max(0, min(255, int(c))) for c in raw_col)
+            else:
+                col = color_on
+            for led_id in raw_ids:
+                if isinstance(led_id, int) and not isinstance(led_id, bool) and 0 <= led_id < TOTAL_LEDS:
+                    colors[led_id] = col
+        else:
+            return jsonify({"error": "leds pattern requires 'ids' or 'colors' list"}), 400
+        _set_all_pixels(colors)
+        return "", 204
+
+    return jsonify({"error": "kind must be 'off', 'on', 'bit', 'rgb_bit', or 'leds'"}), 400
 
 
 def _backup_existing_coordinates(path: str) -> str | None:
@@ -338,6 +375,163 @@ def scan_reconstruct():
             "camera_positions": [[x, y, z] for x, y, z in result.camera_positions],
         }
     )
+
+
+def _safe_token(raw: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(raw)).strip("._")
+    return cleaned or "item"
+
+
+@app.route("/scan/debug/status")
+def scan_debug_status():
+    now = time.time()
+    age = round(now - state.debug_last_poll_ts, 2) if state.debug_last_poll_ts > 0 else None
+    return jsonify(
+        {
+            "phone_connected": age is not None and age < 5.0,
+            "seconds_since_poll": age,
+            "pending_run_id": state.debug_pending_cmd["run_id"] if state.debug_pending_cmd else None,
+            "runs": state.debug_runs,
+        }
+    )
+
+
+@app.route("/scan/debug/trigger", methods=["POST"])
+def scan_debug_trigger():
+    payload = request.get_json(silent=True) or {}
+    steps = payload.get("steps")
+    if not isinstance(steps, list) or len(steps) == 0:
+        return jsonify({"error": "steps must be a non-empty list of {label, pattern}"}), 400
+
+    run_id = _safe_token(payload.get("run_id") or time.strftime("run_%Y%m%d_%H%M%S"))
+    run_dir = state.debug_dir / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    cmd = {
+        "run_id": run_id,
+        "settle_ms": int(payload.get("settle_ms", 130)),
+        "warmup_ms": int(payload.get("warmup_ms", 320)),
+        "max_dim": int(payload.get("max_dim", 768)),
+        "format": str(payload.get("format", "image/jpeg")),
+        "quality": float(payload.get("quality", 0.92)),
+        "turn_off": bool(payload.get("turn_off", True)),
+        "steps": steps,
+    }
+    state.debug_pending_cmd = cmd
+    state.debug_runs[run_id] = {
+        "status": "queued",
+        "num_steps": len(steps),
+        "frames_uploaded": 0,
+        "created_at": time.time(),
+    }
+    return jsonify({"run_id": run_id, "status": "queued", "num_steps": len(steps)})
+
+
+@app.route("/scan/debug/command")
+def scan_debug_command():
+    state.debug_last_poll_ts = time.time()
+    cmd = state.debug_pending_cmd
+    if cmd is None:
+        return jsonify({"command": None})
+    state.debug_pending_cmd = None
+    run_id = cmd["run_id"]
+    if run_id in state.debug_runs:
+        state.debug_runs[run_id]["status"] = "running"
+    return jsonify({"command": cmd})
+
+
+@app.route("/scan/debug/frame/<run_id>/<label>", methods=["POST"])
+def scan_debug_upload_frame(run_id: str, label: str):
+    safe_run = _safe_token(run_id)
+    safe_label = _safe_token(label)
+    run_dir = state.debug_dir / safe_run
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    ctype = (request.content_type or "").lower()
+    ext = ".png" if "png" in ctype else ".jpg"
+    filename = safe_label if safe_label.endswith((".jpg", ".jpeg", ".png")) else f"{safe_label}{ext}"
+    out_path = run_dir / filename
+    data = request.get_data()
+    if not data:
+        return jsonify({"error": "empty frame body"}), 400
+    out_path.write_bytes(data)
+
+    info = state.debug_runs.setdefault(safe_run, {"status": "running", "frames_uploaded": 0})
+    info["frames_uploaded"] = info.get("frames_uploaded", 0) + 1
+    return jsonify({"saved": filename, "bytes": len(data)})
+
+
+@app.route("/scan/debug/finish/<run_id>", methods=["POST"])
+def scan_debug_finish(run_id: str):
+    safe_run = _safe_token(run_id)
+    run_dir = state.debug_dir / safe_run
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    payload = request.get_json(silent=True) or {}
+    meta_path = run_dir / "meta.json"
+    meta_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    info = state.debug_runs.setdefault(safe_run, {})
+    info["status"] = payload.get("status", "done")
+    if payload.get("error"):
+        info["error"] = payload["error"]
+    info["finished_at"] = time.time()
+    return jsonify({"run_id": safe_run, "status": info["status"]})
+
+
+@app.route("/scan/debug/run/<run_id>")
+def scan_debug_get_run(run_id: str):
+    safe_run = _safe_token(run_id)
+    run_dir = state.debug_dir / safe_run
+    if not run_dir.is_dir():
+        return jsonify({"error": f"run '{safe_run}' not found"}), 404
+
+    files = sorted(p.name for p in run_dir.iterdir() if p.is_file())
+    meta = None
+    meta_path = run_dir / "meta.json"
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except ValueError:
+            meta = None
+    return jsonify(
+        {
+            "run_id": safe_run,
+            "state": state.debug_runs.get(safe_run),
+            "files": files,
+            "meta": meta,
+        }
+    )
+
+
+@app.route("/scan/debug/run/<run_id>/bundle.tar.gz")
+def scan_debug_download_bundle(run_id: str):
+    safe_run = _safe_token(run_id)
+    run_dir = state.debug_dir / safe_run
+    if not run_dir.is_dir():
+        return jsonify({"error": f"run '{safe_run}' not found"}), 404
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for p in sorted(run_dir.iterdir()):
+            if p.is_file():
+                tar.add(p, arcname=p.name)
+    buf.seek(0)
+    return Response(
+        buf.getvalue(),
+        mimetype="application/gzip",
+        headers={"Content-Disposition": f'attachment; filename="{safe_run}.tar.gz"'},
+    )
+
+
+@app.route("/scan/debug/run/<run_id>/<filename>")
+def scan_debug_download_file(run_id: str, filename: str):
+    safe_run = _safe_token(run_id)
+    safe_file = _safe_token(filename)
+    file_path = state.debug_dir / safe_run / safe_file
+    if not file_path.is_file():
+        return jsonify({"error": "file not found"}), 404
+    return send_file(file_path.resolve())
 
 
 def _get_ssl_context():

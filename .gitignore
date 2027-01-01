@@ -1,6 +1,7 @@
 coordinates.csv
 coordinates.backup.*.csv
 certs/
+debug_scans/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

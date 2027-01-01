@@ -182,3 +182,87 @@ def test_ssl_context_detection(server_module, tmp_path, monkeypatch):
 
     monkeypatch.setenv("DISABLE_HTTPS", "1")
     assert server_module._get_ssl_context() is None
+
+
+def test_scan_pattern_leds(server_module):
+    client = server_module.app.test_client()
+
+    res = client.post("/scan/pattern", json={"kind": "leds", "ids": [0, 5, 10], "color": [100, 150, 200]})
+    assert res.status_code == 204
+    assert server_module.pixels[0] == (100, 150, 200)
+    assert server_module.pixels[5] == (100, 150, 200)
+    assert server_module.pixels[1] == (0, 0, 0)
+
+    res_c = client.post(
+        "/scan/pattern",
+        json={"kind": "leds", "colors": [[2, 255, 0, 0], [3, 0, 255, 0]]},
+    )
+    assert res_c.status_code == 204
+    assert server_module.pixels[2] == (255, 0, 0)
+    assert server_module.pixels[3] == (0, 255, 0)
+    assert server_module.pixels[0] == (0, 0, 0)
+
+
+def test_remote_lab_debug_lifecycle(server_module, tmp_path):
+    import io
+    import tarfile
+
+    server_module.state.debug_dir = tmp_path / "debug_scans"
+    server_module.state.debug_pending_cmd = None
+    server_module.state.debug_runs.clear()
+    client = server_module.app.test_client()
+
+    # Trigger recipe
+    trig = client.post(
+        "/scan/debug/trigger",
+        json={
+            "run_id": "exp_test",
+            "settle_ms": 100,
+            "steps": [
+                {"label": "on", "pattern": {"kind": "on", "brightness": 120}},
+                {"label": "off", "pattern": {"kind": "off"}},
+            ],
+        },
+    )
+    assert trig.status_code == 200
+    assert trig.get_json()["run_id"] == "exp_test"
+
+    # Phone polls and picks up command
+    poll1 = client.get("/scan/debug/command")
+    assert poll1.status_code == 200
+    cmd = poll1.get_json()["command"]
+    assert cmd["run_id"] == "exp_test"
+    assert len(cmd["steps"]) == 2
+
+    # Second poll returns null; status shows phone connected
+    assert client.get("/scan/debug/command").get_json()["command"] is None
+    st = client.get("/scan/debug/status").get_json()
+    assert st["phone_connected"] is True
+
+    # Phone uploads frames and finishes
+    up = client.post(
+        "/scan/debug/frame/exp_test/000_on",
+        data=b"\xff\xd8\xfffakejpg",
+        content_type="image/jpeg",
+    )
+    assert up.status_code == 200
+    assert up.get_json()["saved"] == "000_on.jpg"
+
+    fin = client.post(
+        "/scan/debug/finish/exp_test",
+        json={"status": "done", "width": 768, "height": 576},
+    )
+    assert fin.status_code == 200
+
+    # Inspect run + download tar.gz bundle
+    run_info = client.get("/scan/debug/run/exp_test").get_json()
+    assert "000_on.jpg" in run_info["files"]
+    assert "meta.json" in run_info["files"]
+    assert run_info["meta"]["width"] == 768
+
+    bundle = client.get("/scan/debug/run/exp_test/bundle.tar.gz")
+    assert bundle.status_code == 200
+    with tarfile.open(fileobj=io.BytesIO(bundle.data), mode="r:gz") as tar:
+        names = set(tar.getnames())
+        assert "000_on.jpg" in names
+        assert "meta.json" in names
