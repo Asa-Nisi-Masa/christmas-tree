@@ -1,4 +1,3 @@
-import threading
 from pathlib import Path
 
 import board
@@ -28,8 +27,6 @@ pixels.show()
 
 coords = {}
 light_show = None
-is_drawing = False
-pixels_lock = threading.Lock()
 if not Path(PATH_SAVE).exists():
     print(f"Couldn't find {PATH_SAVE} - server will be started for the initial coordinate capturing")
 else:
@@ -61,7 +58,7 @@ def status():
             }
         )
 
-    return jsonify({**light_show.get_status(), "drawing": is_drawing, "ready": True})
+    return jsonify({**light_show.get_status(), "ready": True})
 
 
 @app.route("/coords")
@@ -74,48 +71,25 @@ def get_coords():
 
 @app.route("/draw", methods=["POST"])
 def draw():
-    global is_drawing
-
     if light_show is None:
         return jsonify({"error": f"{PATH_SAVE} not found"}), 503
 
     payload = request.get_json(silent=True) or {}
 
     if payload.get("clear"):
-        with pixels_lock:
-            light_show.stop(clear_pixels=True)
-            is_drawing = False
+        light_show.stop(clear_pixels=True)
         return "", 204
 
     updates = payload.get("pixels")
     if not isinstance(updates, list):
         return jsonify({"error": "pixels must be a list of [id, r, g, b]"}), 400
 
-    with pixels_lock:
-        if light_show.is_running():
-            light_show.stop(clear_pixels=True)
-
-        for entry in updates:
-            if not isinstance(entry, list) or len(entry) != 4:
-                continue
-            led_id, r, g, b = entry
-            if not isinstance(led_id, int) or not (0 <= led_id < TOTAL_LEDS):
-                continue
-            pixels[led_id] = (
-                max(0, min(255, int(r))),
-                max(0, min(255, int(g))),
-                max(0, min(255, int(b))),
-            )
-
-        pixels.show()
-        is_drawing = True
+    light_show.draw_pixels(updates)
     return "", 204
 
 
 @app.route("/process", methods=["POST"])
 def process_data():
-    global is_drawing
-
     if light_show is None:
         return jsonify({"error": f"{PATH_SAVE} not found"}), 503
 
@@ -129,10 +103,9 @@ def process_data():
     if unknown:
         return jsonify({"error": f"Unknown effect(s): {', '.join(unknown)}"}), 400
 
-    is_drawing = False
     light_show.show_effects(selected_effects)
 
-    return jsonify({"message": "Received!", **light_show.get_status(), "drawing": False})
+    return jsonify({"message": "Received!", **light_show.get_status()})
 
 
 @app.route("/fire/<int:led_id>", methods=["POST", "DELETE"])
