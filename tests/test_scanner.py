@@ -8,7 +8,9 @@ import pytest
 from christmas_tree.common.scanner import (
     CameraView,
     decode_frames,
+    decode_rgb_frames,
     get_pattern_mask,
+    get_rgb_pattern_colors,
     get_scan_sequence,
     led_bit,
     num_code_bits,
@@ -117,10 +119,14 @@ def _make_synthetic_cone_tree(n_leds: int = 500, seed: int = 123) -> Dict[int, n
 def test_encoding_bit_counts_and_uniqueness():
     assert num_id_bits(500) == 9
     assert num_code_bits(500) == 10
-    seq = get_scan_sequence(500)
-    assert len(seq) == 22
-    assert seq[0] == {"kind": "off"}
-    assert seq[1] == {"kind": "on"}
+    seq_rgb = get_scan_sequence(500, rgb=True)
+    assert len(seq_rgb) == 10
+    assert seq_rgb[0] == {"kind": "off"}
+    assert seq_rgb[1] == {"kind": "on"}
+    assert seq_rgb[2] == {"kind": "rgb_bit", "group": 0, "bits": [0, 1, 2], "value": 1}
+
+    seq_mono = get_scan_sequence(500, rgb=False)
+    assert len(seq_mono) == 22
 
     id_bits = num_id_bits(500)
     codes = set()
@@ -225,6 +231,50 @@ def test_decode_frames_handles_handheld_camera_shake():
         bit_lo.append(render_shifted(lo_ids, rng.uniform(-6, 6), rng.uniform(-6, 6)))
 
     detected = decode_frames(off_frame, on_frame, bit_hi, bit_lo, total_leds)
+    assert len(detected) == 36
+    for lid, (tx, ty) in true_pos.items():
+        dx, dy = detected[lid]
+        assert abs(dx - tx) < 0.5
+        assert abs(dy - ty) < 0.5
+
+
+def test_decode_rgb_frames_with_shake_and_channel_crosstalk():
+    total_leds = 64
+    H, W = 120, 160
+    rng = np.random.default_rng(29)
+    n_bits = num_code_bits(total_leds)
+    n_groups = (n_bits + 2) // 3
+
+    true_pos = {}
+    for idx in range(36):
+        row, col = divmod(idx, 6)
+        true_pos[idx] = (24.0 + col * 20.0, 20.0 + row * 16.0)
+
+    yy, xx = np.mgrid[0:H, 0:W]
+    off_rgb = np.full((H, W, 3), 20.0) + rng.normal(0.0, 1.0, size=(H, W, 3))
+    # Simulate 10% realistic Bayer channel crosstalk
+    crosstalk = np.array([[1.0, 0.10, 0.05], [0.08, 1.0, 0.08], [0.05, 0.10, 1.0]])
+
+    def render_rgb(colors_per_led, sx, sy):
+        img = np.full((H, W, 3), 20.0) + rng.normal(0.0, 1.0, size=(H, W, 3))
+        for lid, (cx, cy) in true_pos.items():
+            col = crosstalk @ np.array(colors_per_led[lid], dtype=np.float64)
+            if col.max() <= 0:
+                continue
+            blob = np.exp(-((xx - (cx + sx)) ** 2 + (yy - (cy + sy)) ** 2) / (2.0 * 1.4**2))
+            img += blob[:, :, None] * col[None, None, :]
+        return np.clip(img, 0, 255)
+
+    on_rgb = render_rgb([(160, 160, 160)] * total_leds, 0.0, 0.0)
+    rgb_hi, rgb_lo = [], []
+    for g in range(n_groups):
+        bits = list(range(g * 3, min(g * 3 + 3, n_bits)))
+        hi_colors = get_rgb_pattern_colors(total_leds, bits, 1, 160)
+        lo_colors = get_rgb_pattern_colors(total_leds, bits, 0, 160)
+        rgb_hi.append(render_rgb(hi_colors, rng.uniform(-5, 5), rng.uniform(-5, 5)))
+        rgb_lo.append(render_rgb(lo_colors, rng.uniform(-5, 5), rng.uniform(-5, 5)))
+
+    detected = decode_rgb_frames(off_rgb, on_rgb, rgb_hi, rgb_lo, total_leds)
     assert len(detected) == 36
     for lid, (tx, ty) in true_pos.items():
         dx, dy = detected[lid]

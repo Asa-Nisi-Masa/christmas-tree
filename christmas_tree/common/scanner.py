@@ -56,17 +56,52 @@ def get_pattern_mask(total_leds: int, bit_index: int, value: int) -> List[bool]:
     return [led_bit(i, bit_index, id_bits) == value for i in range(total_leds)]
 
 
-def get_scan_sequence(total_leds: int) -> List[Dict]:
-    """Return the ordered list of flash patterns for a single camera view."""
+def get_scan_sequence(total_leds: int, *, rgb: bool = True) -> List[Dict]:
+    """Return the ordered list of flash patterns for a single camera view.
+
+    When `rgb=True` (default), packs 3 bits per frame into the R, G, B channels
+    (10 frames total for 500 LEDs instead of 22, ~2.2x faster for handheld scans).
+    """
     n_bits = num_code_bits(total_leds)
     seq: List[Dict] = [
         {"kind": "off"},
         {"kind": "on"},
     ]
-    for bit in range(n_bits):
-        seq.append({"kind": "bit", "bit": bit, "value": 1})
-        seq.append({"kind": "bit", "bit": bit, "value": 0})
+    if rgb:
+        for group_idx, start in enumerate(range(0, n_bits, 3)):
+            bits = list(range(start, min(start + 3, n_bits)))
+            seq.append({"kind": "rgb_bit", "group": group_idx, "bits": bits, "value": 1})
+            seq.append({"kind": "rgb_bit", "group": group_idx, "bits": bits, "value": 0})
+    else:
+        for bit in range(n_bits):
+            seq.append({"kind": "bit", "bit": bit, "value": 1})
+            seq.append({"kind": "bit", "bit": bit, "value": 0})
     return seq
+
+
+def get_rgb_pattern_colors(
+    total_leds: int,
+    bits: Sequence[int],
+    value: int,
+    brightness: int,
+) -> List[Tuple[int, int, int]]:
+    """Return per-LED (r, g, b) tuples for an RGB multi-bit complementary frame."""
+    if value not in (0, 1):
+        raise ValueError(f"value must be 0 or 1, got {value}")
+    if not (1 <= len(bits) <= 3):
+        raise ValueError(f"bits must have 1..3 entries, got {len(bits)}")
+    id_bits = num_id_bits(total_leds)
+    b0 = bits[0]
+    b1 = bits[1] if len(bits) > 1 else None
+    b2 = bits[2] if len(bits) > 2 else None
+    return [
+        (
+            brightness if led_bit(i, b0, id_bits) == value else 0,
+            brightness if (b1 is not None and led_bit(i, b1, id_bits) == value) else 0,
+            brightness if (b2 is not None and led_bit(i, b2, id_bits) == value) else 0,
+        )
+        for i in range(total_leds)
+    ]
 
 
 def _estimate_frame_shift(
@@ -245,6 +280,107 @@ def decode_frames(
     return detected
 
 
+def decode_rgb_frames(
+    off_frame: np.ndarray,
+    on_frame: np.ndarray,
+    rgb_hi_frames: Sequence[np.ndarray],
+    rgb_lo_frames: Sequence[np.ndarray],
+    total_leds: int,
+    *,
+    min_on_diff: float = 18.0,
+    min_bit_diff: float = 6.0,
+    min_pixels: int = 1,
+    max_cluster_std: float = 20.0,
+    max_shift: int = 10,
+) -> Dict[int, Tuple[float, float]]:
+    """Decode per-LED 2D centroids from RGB 3-bit-per-frame complementary images.
+
+    Each input frame has shape `(H, W, 3)` in RGB order.
+    """
+    id_bits = num_id_bits(total_leds)
+    n_bits = id_bits + 1
+    n_groups = (n_bits + 2) // 3
+    if len(rgb_hi_frames) != n_groups or len(rgb_lo_frames) != n_groups:
+        raise ValueError(f"Expected {n_groups} RGB frame pairs, got {len(rgb_hi_frames)} and {len(rgb_lo_frames)}")
+
+    def _to_luma(rgb: np.ndarray) -> np.ndarray:
+        arr = np.asarray(rgb, dtype=np.float32)
+        return 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
+
+    off_luma = _to_luma(off_frame)
+    on_luma = _to_luma(on_frame)
+    diff = on_luma - off_luma
+
+    ys, xs = np.nonzero(diff >= min_on_diff)
+    if ys.size == 0:
+        return {}
+
+    weights = diff[ys, xs]
+    if weights.size > 300:
+        top_idx = np.argpartition(weights, -300)[-300:]
+    else:
+        top_idx = np.arange(weights.size)
+    ref_xs, ref_ys, ref_w = xs[top_idx], ys[top_idx], weights[top_idx]
+
+    valid = np.ones(ys.size, dtype=bool)
+    code_bits = np.zeros((n_bits, ys.size), dtype=np.uint8)
+
+    for g in range(n_groups):
+        hi_rgb = np.asarray(rgb_hi_frames[g], dtype=np.float32)
+        lo_rgb = np.asarray(rgb_lo_frames[g], dtype=np.float32)
+        dx_hi, dy_hi = _estimate_frame_shift(_to_luma(hi_rgb) - off_luma, ref_xs, ref_ys, ref_w, max_shift=max_shift)
+        dx_lo, dy_lo = _estimate_frame_shift(_to_luma(lo_rgb) - off_luma, ref_xs, ref_ys, ref_w, max_shift=max_shift)
+
+        for ch in range(3):
+            bit_idx = g * 3 + ch
+            if bit_idx >= n_bits:
+                break
+            hi_v = _sample_shifted_smooth(hi_rgb[..., ch], ys, xs, dx_hi, dy_hi)
+            lo_v = _sample_shifted_smooth(lo_rgb[..., ch], ys, xs, dx_lo, dy_lo)
+            delta = hi_v - lo_v
+            valid &= np.abs(delta) >= min_bit_diff
+            code_bits[bit_idx] = (delta > 0).astype(np.uint8)
+
+    if not np.any(valid):
+        return {}
+
+    ys = ys[valid]
+    xs = xs[valid]
+    weights = weights[valid]
+    code_bits = code_bits[:, valid]
+
+    powers = (1 << np.arange(id_bits, dtype=np.int32))[:, None]
+    led_ids = np.sum(code_bits[:id_bits].astype(np.int32) * powers, axis=0)
+    parity_computed = np.sum(code_bits[:id_bits], axis=0) & 1
+    parity_ok = (parity_computed == code_bits[id_bits]) & (led_ids < total_leds)
+
+    ys = ys[parity_ok]
+    xs = xs[parity_ok]
+    weights = weights[parity_ok]
+    led_ids = led_ids[parity_ok]
+
+    detected: Dict[int, Tuple[float, float]] = {}
+    for led_id in np.unique(led_ids):
+        mask = led_ids == led_id
+        if int(np.sum(mask)) < min_pixels:
+            continue
+        lx = xs[mask].astype(np.float64)
+        ly = ys[mask].astype(np.float64)
+        lw = weights[mask].astype(np.float64)
+        w_sum = lw.sum()
+        cx = float(np.dot(lx, lw) / w_sum)
+        cy = float(np.dot(ly, lw) / w_sum)
+
+        if lx.size > 1:
+            std = float(np.sqrt(np.mean((lx - cx) ** 2 + (ly - cy) ** 2)))
+            if std > max_cluster_std:
+                continue
+
+        detected[int(led_id)] = (cx, cy)
+
+    return detected
+
+
 # ---------------------------------------------------------------------------
 # 2. Geometry Primitives (Rodrigues, Projection, Triangulation, Essential, PnP)
 # ---------------------------------------------------------------------------
@@ -262,7 +398,8 @@ class CameraView:
     def effective_focal_length(self) -> float:
         if self.focal_length is not None and self.focal_length > 0:
             return float(self.focal_length)
-        return 1.2 * float(max(self.width, self.height))
+        # Modern phone rear cameras are ~24-28mm eq (~0.75-0.85 * max(W, H))
+        return 0.8 * float(max(self.width, self.height))
 
     def normalize(self, px: float, py: float) -> Tuple[float, float]:
         f = self.effective_focal_length()
@@ -940,7 +1077,7 @@ def _align_and_scale_tree(
 def reconstruct_3d(
     views: Sequence[CameraView],
     *,
-    reproj_threshold_px: float = 8.0,
+    reproj_threshold_px: float = 12.0,
     target_half_height: float = 0.85,
     seed: int = 42,
 ) -> ReconstructionResult:

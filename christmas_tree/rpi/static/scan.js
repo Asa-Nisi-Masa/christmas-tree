@@ -143,15 +143,25 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
         }
     }
 
-    function grabLuminanceFrame(capW, capH) {
+    function grabFrame(capW, capH) {
         offCtx.drawImage(video, 0, 0, capW, capH);
         const imgData = offCtx.getImageData(0, 0, capW, capH);
         const rgba = imgData.data;
-        const luma = new Uint8Array(capW * capH);
-        for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
-            luma[i] = (rgba[p] * 77 + rgba[p + 1] * 150 + rgba[p + 2] * 29) >> 8;
+        const n = capW * capH;
+        const r = new Uint8Array(n);
+        const g = new Uint8Array(n);
+        const b = new Uint8Array(n);
+        const luma = new Uint8Array(n);
+        for (let i = 0, p = 0; i < n; i++, p += 4) {
+            const rv = rgba[p];
+            const gv = rgba[p + 1];
+            const bv = rgba[p + 2];
+            r[i] = rv;
+            g[i] = gv;
+            b[i] = bv;
+            luma[i] = (rv * 77 + gv * 150 + bv * 29) >> 8;
         }
-        return { luma, imgData };
+        return { channels: [r, g, b], luma, imgData };
     }
 
     function estimateFrameShift(frameLuma, offLuma, refXs, refYs, refWs, capW, capH) {
@@ -225,7 +235,8 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
         ) * 0.125;
     }
 
-    function decodeCapturedFrames(offLuma, onLuma, bitHi, bitLo, capW, capH, totalLeds, idBits) {
+    function decodeCapturedFrames(offLuma, onLuma, bitEntries, capW, capH, totalLeds, idBits) {
+        // bitEntries[b] = { hiPlane, loPlane, hiLuma, loLuma }
         const nBits = idBits + 1;
 
         // Collect active pixels and pick brightest anchors for handheld shake alignment
@@ -254,12 +265,23 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
             refYs[i] = anchors[i][2];
         }
 
-        // Align every bit frame to compensate for handheld camera drift
+        // Align every unique captured frame once (cache by luma buffer identity for RGB groups)
+        const shiftCache = new Map();
+        function getShift(frameLuma) {
+            if (!shiftCache.has(frameLuma)) {
+                shiftCache.set(
+                    frameLuma,
+                    estimateFrameShift(frameLuma, offLuma, refXs, refYs, refWs, capW, capH)
+                );
+            }
+            return shiftCache.get(frameLuma);
+        }
+
         const hiShifts = new Array(nBits);
         const loShifts = new Array(nBits);
         for (let b = 0; b < nBits; b++) {
-            hiShifts[b] = estimateFrameShift(bitHi[b], offLuma, refXs, refYs, refWs, capW, capH);
-            loShifts[b] = estimateFrameShift(bitLo[b], offLuma, refXs, refYs, refWs, capW, capH);
+            hiShifts[b] = getShift(bitEntries[b].hiLuma);
+            loShifts[b] = getShift(bitEntries[b].loLuma);
         }
 
         const sumX = new Float64Array(totalLeds);
@@ -281,8 +303,8 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
             for (let b = 0; b < nBits; b++) {
                 const [dxHi, dyHi] = hiShifts[b];
                 const [dxLo, dyLo] = loShifts[b];
-                const hiVal = sampleSmooth(bitHi[b], x + dxHi, y + dyHi, capW, capH);
-                const loVal = sampleSmooth(bitLo[b], x + dxLo, y + dyLo, capW, capH);
+                const hiVal = sampleSmooth(bitEntries[b].hiPlane, x + dxHi, y + dyHi, capW, capH);
+                const loVal = sampleSmooth(bitEntries[b].loPlane, x + dxLo, y + dyLo, capW, capH);
                 const delta = hiVal - loVal;
                 if (delta >= MIN_BIT_DIFF) {
                     if (b < idBits) {
@@ -387,13 +409,12 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
 
         resetBtn.hidden = savedViews.length === 0;
         previewBtn.disabled = savedViews.length === 0 || isScanning || isReconstructing;
-        saveBtn.disabled = !previewCoords || savedViews.length === 0 || isScanning || isReconstructing;
+        saveBtn.disabled = savedViews.length === 0 || isScanning || isReconstructing;
     }
 
     function invalidatePreview() {
         previewCoords = null;
         previewCard.hidden = true;
-        saveBtn.disabled = true;
     }
 
     function setReviewMode(active) {
@@ -434,8 +455,12 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
             let offLuma = null;
             let onLuma = null;
             let onImgData = null;
-            const bitHi = new Array(nBits);
-            const bitLo = new Array(nBits);
+            const bitEntries = Array.from({ length: nBits }, () => ({
+                hiPlane: null,
+                loPlane: null,
+                hiLuma: null,
+                loLuma: null,
+            }));
 
             for (let i = 0; i < seq.length; i++) {
                 const step = seq[i];
@@ -445,17 +470,30 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
                 await sleep(settleMs);
                 await nextAnimationFrame();
 
-                const { luma, imgData } = grabLuminanceFrame(capW, capH);
+                const frame = grabFrame(capW, capH);
                 if (step.kind === "off") {
-                    offLuma = luma;
+                    offLuma = frame.luma;
                 } else if (step.kind === "on") {
-                    onLuma = luma;
-                    onImgData = imgData;
+                    onLuma = frame.luma;
+                    onImgData = frame.imgData;
+                } else if (step.kind === "rgb_bit") {
+                    for (let ch = 0; ch < step.bits.length; ch++) {
+                        const bitIdx = step.bits[ch];
+                        if (step.value === 1) {
+                            bitEntries[bitIdx].hiPlane = frame.channels[ch];
+                            bitEntries[bitIdx].hiLuma = frame.luma;
+                        } else {
+                            bitEntries[bitIdx].loPlane = frame.channels[ch];
+                            bitEntries[bitIdx].loLuma = frame.luma;
+                        }
+                    }
                 } else if (step.kind === "bit") {
                     if (step.value === 1) {
-                        bitHi[step.bit] = luma;
+                        bitEntries[step.bit].hiPlane = frame.luma;
+                        bitEntries[step.bit].hiLuma = frame.luma;
                     } else {
-                        bitLo[step.bit] = luma;
+                        bitEntries[step.bit].loPlane = frame.luma;
+                        bitEntries[step.bit].loLuma = frame.luma;
                     }
                 }
             }
@@ -464,8 +502,7 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
             const points = decodeCapturedFrames(
                 offLuma,
                 onLuma,
-                bitHi,
-                bitLo,
+                bitEntries,
                 capW,
                 capH,
                 cfg.total_leds,
@@ -503,10 +540,10 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
     }
 
     function computePreviewBounds(rawCoords) {
-        const ys = rawCoords.map((c) => c[2]);
+        const ys = rawCoords.map((c) => c[2]).sort((a, b) => a - b);
         const rs = rawCoords.map((c) => Math.hypot(c[1], c[3])).sort((a, b) => a - b);
-        const yMin = Math.min(...ys);
-        const yMax = Math.max(...ys);
+        const yMin = ys[Math.floor(ys.length * 0.02)] ?? -1;
+        const yMax = ys[Math.min(ys.length - 1, Math.floor(ys.length * 0.98))] ?? 1;
         const p95Idx = Math.min(rs.length - 1, Math.floor(rs.length * 0.95));
         const r95 = rs[p95Idx] || 1;
         return { yMin, yMax, r95 };
@@ -564,6 +601,11 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
         previewBtn.disabled = true;
         saveBtn.disabled = true;
 
+        const activeBtn = shouldSave ? saveBtn : previewBtn;
+        const origLabel = activeBtn.textContent;
+        activeBtn.classList.add("is-loading");
+        activeBtn.textContent = shouldSave ? "Reconstructing & Saving..." : "Reconstructing 3D...";
+
         try {
             const res = await fetch("/scan/reconstruct", {
                 method: "POST",
@@ -598,11 +640,13 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
                 showToast(`Saved ${data.mapped_leds} LED coordinates${backupNote}!`);
                 if (onCoordsSaved) onCoordsSaved();
             } else {
-                showToast(`Reconstructed ${data.mapped_leds} LEDs — inspect preview and save when ready.`);
+                showToast(`Reconstructed ${data.mapped_leds} LEDs — inspect preview or save.`);
             }
         } catch (err) {
             showToast(`Reconstruction failed: ${err.message}`, true);
         } finally {
+            activeBtn.classList.remove("is-loading");
+            activeBtn.textContent = origLabel;
             isReconstructing = false;
             updateViewsUI();
         }

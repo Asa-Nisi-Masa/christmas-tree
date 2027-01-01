@@ -13,6 +13,7 @@ from christmas_tree.common import effect_registry
 from christmas_tree.common.scanner import (
     CameraView,
     get_pattern_mask,
+    get_rgb_pattern_colors,
     get_scan_sequence,
     num_code_bits,
     num_id_bits,
@@ -169,12 +170,14 @@ def fill():
 
 @app.route("/scan/config")
 def scan_config():
+    use_rgb = request.args.get("mode", "rgb") != "mono"
     return jsonify(
         {
             "total_leds": TOTAL_LEDS,
             "id_bits": num_id_bits(TOTAL_LEDS),
             "code_bits": num_code_bits(TOTAL_LEDS),
-            "sequence": get_scan_sequence(TOTAL_LEDS),
+            "mode": "rgb" if use_rgb else "mono",
+            "sequence": get_scan_sequence(TOTAL_LEDS, rgb=use_rgb),
         }
     )
 
@@ -221,7 +224,26 @@ def scan_pattern():
         pixels.show()
         return "", 204
 
-    return jsonify({"error": "kind must be 'off', 'on', or 'bit'"}), 400
+    if kind == "rgb_bit":
+        bits = payload.get("bits")
+        value = payload.get("value")
+        n_bits = num_code_bits(TOTAL_LEDS)
+        if (
+            not isinstance(bits, list)
+            or not (1 <= len(bits) <= 3)
+            or any(not isinstance(b, int) or isinstance(b, bool) or not (0 <= b < n_bits) for b in bits)
+        ):
+            return jsonify({"error": f"bits must be a list of 1..3 integers in 0..{n_bits - 1}"}), 400
+        if not isinstance(value, int) or isinstance(value, bool) or value not in (0, 1):
+            return jsonify({"error": "value must be 0 or 1"}), 400
+
+        colors = get_rgb_pattern_colors(TOTAL_LEDS, bits, value, brightness)
+        for i, color in enumerate(colors):
+            pixels[i] = color
+        pixels.show()
+        return "", 204
+
+    return jsonify({"error": "kind must be 'off', 'on', 'bit', or 'rgb_bit'"}), 400
 
 
 def _backup_existing_coordinates(path: str) -> str | None:

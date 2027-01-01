@@ -58,14 +58,24 @@ def test_scan_config_and_pattern(server_module):
     assert cfg["total_leds"] == 500
     assert cfg["id_bits"] == 9
     assert cfg["code_bits"] == 10
-    assert len(cfg["sequence"]) == 22
+    assert cfg["mode"] == "rgb"
+    assert len(cfg["sequence"]) == 10
 
     # Pattern: on
     res = client.post("/scan/pattern", json={"kind": "on", "brightness": 100})
     assert res.status_code == 204
     assert all(px == (100, 100, 100) for px in server_module.pixels._buf)
 
-    # Pattern: bit 0 == 1 (odd LED indices lit)
+    # Pattern: rgb_bit [0, 1, 2] == 1
+    # LED 0 (000) -> (0,0,0); LED 1 (001) -> (90,0,0); LED 2 (010) -> (0,90,0); LED 7 (111) -> (90,90,90)
+    res = client.post("/scan/pattern", json={"kind": "rgb_bit", "bits": [0, 1, 2], "value": 1, "brightness": 90})
+    assert res.status_code == 204
+    assert server_module.pixels[0] == (0, 0, 0)
+    assert server_module.pixels[1] == (90, 0, 0)
+    assert server_module.pixels[2] == (0, 90, 0)
+    assert server_module.pixels[7] == (90, 90, 90)
+
+    # Pattern: legacy mono bit 0 == 1 (odd LED indices lit)
     res = client.post("/scan/pattern", json={"kind": "bit", "bit": 0, "value": 1, "brightness": 90})
     assert res.status_code == 204
     assert server_module.pixels[0] == (0, 0, 0)
@@ -82,6 +92,8 @@ def test_scan_config_and_pattern(server_module):
     assert client.post("/scan/pattern", json={"kind": "bogus"}).status_code == 400
     assert client.post("/scan/pattern", json={"kind": "bit", "bit": 99, "value": 1}).status_code == 400
     assert client.post("/scan/pattern", json={"kind": "bit", "bit": 0, "value": 2}).status_code == 400
+    assert client.post("/scan/pattern", json={"kind": "rgb_bit", "bits": [], "value": 1}).status_code == 400
+    assert client.post("/scan/pattern", json={"kind": "rgb_bit", "bits": [0, 1, 2, 3], "value": 1}).status_code == 400
 
 
 def test_scan_reconstruct_preview_save_backup_and_hot_reload(server_module, tmp_path):
