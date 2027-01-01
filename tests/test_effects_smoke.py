@@ -84,3 +84,33 @@ def test_effect_contract_and_smoke(effect_name, monkeypatch):
     assert pixels.shows >= 1
     # At least one LED must have been lit non-black
     assert any(c != (0, 0, 0) for c in pixels._buf)
+
+
+def test_analyze_tree_geometry_preserves_clean_bounds_and_skips_floor_loop():
+    from christmas_tree.common.utils import analyze_tree_geometry
+
+    # 1. Clean cone [-1, 1] -> exact bounds preserved
+    clean = _make_sparse_proportional_cone()
+    g_clean = analyze_tree_geometry(clean)
+    assert np.isclose(g_clean.y_min, -1.0, atol=1e-6)
+    assert np.isclose(g_clean.y_max, 1.0, atol=1e-6)
+    assert g_clean.base_radius > g_clean.top_radius
+
+    # 2. Tree spanning [-0.51, 1.0] with 3 dangling floor-wire LEDs at [-1.0, -0.96]
+    rng = np.random.default_rng(9)
+    with_loop = {}
+    for i in range(200):
+        y = float(rng.uniform(-0.51, 1.0))
+        r = 0.42 * (1.0 - (y + 0.51) / 1.51) + 0.05
+        theta = float(rng.uniform(0.0, 2.0 * np.pi))
+        with_loop[i] = (r * float(np.cos(theta)), y, r * float(np.sin(theta)))
+    with_loop[0] = (0.4, -0.51, 0.0)
+    with_loop[1] = (0.0, 1.0, 0.0)
+    with_loop[900] = (0.2, -1.0, -0.3)
+    with_loop[901] = (0.25, -0.98, -0.32)
+    with_loop[902] = (0.22, -0.96, -0.31)
+
+    g_loop = analyze_tree_geometry(with_loop)
+    assert np.isclose(g_loop.y_min, -0.51, atol=1e-6)
+    assert np.isclose(g_loop.y_max, 1.0, atol=1e-6)
+    assert np.isclose(g_loop.y_mid, 0.245, atol=1e-3)

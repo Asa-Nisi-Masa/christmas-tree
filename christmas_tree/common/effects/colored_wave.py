@@ -3,7 +3,7 @@ import time
 
 import numpy as np
 
-from christmas_tree.common.utils import effect, mix
+from christmas_tree.common.utils import analyze_tree_geometry, effect, mix
 
 
 @effect(name="Colored wave")
@@ -12,7 +12,8 @@ def colored_wave(pixels, coords):
     green = (0, 255, 0)
     blue = (0, 0, 255)
 
-    pts = np.array(list(coords.values()), dtype=np.float64)
+    g = analyze_tree_geometry(coords)
+    pts = g.inlier_pts
     wave_dir = np.array([-1.0, -1.0, 0.0], dtype=np.float64)
     wave_dir /= np.linalg.norm(wave_dir)
     proj = pts @ wave_dir

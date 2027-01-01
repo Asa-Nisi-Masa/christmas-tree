@@ -1,11 +1,13 @@
 import math
 import time
 
-from christmas_tree.common.utils import decayed_color, effect, mix
+from christmas_tree.common.utils import analyze_tree_geometry, decayed_color, effect, mix
 
 
 @effect(name="XZ rotation")
 def xz_rotation(pixels, coords):
+    g = analyze_tree_geometry(coords)
+    cx, cz = g.cx, g.cz
     two_pi = 2.0 * math.pi
     pi_3 = math.pi / 3.0
     two_pi_3 = 2.0 * math.pi / 3.0
@@ -34,7 +36,7 @@ def xz_rotation(pixels, coords):
         wraps = theta2 < theta1
         for i in coords:
             x, _, z = coords[i]
-            angle = math.atan2(z, x) % two_pi
+            angle = math.atan2(z - cz, x - cx) % two_pi
 
             in_sector = (angle > theta1 or angle < theta2) if wraps else (theta1 < angle < theta2)
             pixels[i] = color if in_sector else decayed_color(pixels[i], decay)

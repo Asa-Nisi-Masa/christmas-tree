@@ -3,12 +3,13 @@ import time
 
 import numpy as np
 
-from christmas_tree.common.utils import decayed_color, effect, random_color
+from christmas_tree.common.utils import analyze_tree_geometry, decayed_color, effect, random_color
 
 
 @effect(name="Color Bloom")
 def color_bloom(pixels, coords):
-    pts = np.array(list(coords.values()), dtype=np.float64)
+    g = analyze_tree_geometry(coords)
+    pts = g.inlier_pts
 
     def _new_bloom():
         center = pts[np.random.randint(len(pts))]

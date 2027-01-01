@@ -3,14 +3,14 @@ import time
 
 import numpy as np
 
-from christmas_tree.common.utils import effect, random_color
+from christmas_tree.common.utils import analyze_tree_geometry, effect, random_color
 
 
 @effect(name="Rotating ring")
 def rotating_ring(pixels, coords):
-    ys = np.array([p[1] for p in coords.values()], dtype=np.float64)
-    y_span = max(float(ys.max() - ys.min()), 0.5)
-    width = 0.04 * y_span
+    g = analyze_tree_geometry(coords)
+    cx, cy, cz = g.cx, g.y_mid, g.cz
+    width = 0.05 * g.y_span
     omega = 2.2  # rad/s
     color = random_color()
 
@@ -42,7 +42,7 @@ def rotating_ring(pixels, coords):
 
         for i in coords:
             x, y, z = coords[i]
-            if abs(ax * x + ay * y + az * z) < width:
+            if abs(ax * (x - cx) + ay * (y - cy) + az * (z - cz)) < width:
                 pixels[i] = color
             else:
                 pixels[i] = (0, 0, 0)

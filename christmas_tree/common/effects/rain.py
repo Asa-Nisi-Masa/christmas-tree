@@ -1,33 +1,31 @@
+import math
 import time
 
 import numpy as np
 
-from christmas_tree.common.utils import decayed_color, effect, random_color
+from christmas_tree.common.utils import analyze_tree_geometry, decayed_color, effect, random_color
 
 
 @effect(name="Rain")
 def rain(pixels, coords):
-    xs, ys, zs = np.array(list(coords.values())).T
-    y_min, y_max = float(ys.min()), float(ys.max())
-    y_span = max(y_max - y_min, 0.5)
-    lower_half = ys < 0.5 * (y_min + y_max)
-    spread = float(np.percentile(np.hypot(xs, zs)[lower_half], 85)) if np.any(lower_half) else 0.5
-
-    def _new_drop():
-        angle = np.random.uniform(0, 2 * np.pi)
-        r = spread * np.sqrt(np.random.uniform(0, 1))
-        return float(r * np.cos(angle)), float(np.random.uniform(y_max, y_max + 0.5 * y_span)), float(r * np.sin(angle))
-
-    xr1, yr1, zr1 = _new_drop()
-    xr2, yr2, zr2 = _new_drop()
-    xr3, yr3, zr3 = _new_drop()
-
+    g = analyze_tree_geometry(coords)
+    num_drops = 6
+    size = max(0.11, 0.085 * g.y_span)
+    size_sq = size * size
+    decay = 1.45
+    fall_speed = 1.2 * g.y_span
     color = random_color()
 
-    size = 0.075 * y_span
-    size_sq = size * size
-    decay = 1.5
-    fall_speed = 1.4 * y_span
+    def _new_drop(initial: bool = False):
+        angle = float(np.random.uniform(0.0, 2.0 * math.pi))
+        r_frac = float(np.sqrt(np.random.uniform(0.25, 1.0)))
+        if initial:
+            y = float(np.random.uniform(g.y_min, g.y_max))
+        else:
+            y = float(np.random.uniform(g.y_max, g.y_max + 0.15 * g.y_span))
+        return [angle, r_frac, y]
+
+    drops = [_new_drop(initial=True) for _ in range(num_drops)]
     last = time.time()
 
     while True:
@@ -35,29 +33,22 @@ def rain(pixels, coords):
         dt = min(now - last, 0.1)
         last = now
 
+        dy = fall_speed * dt
+        positions = []
+        for k, drop in enumerate(drops):
+            drop[2] -= dy
+            if drop[2] < g.y_min:
+                drops[k] = _new_drop(initial=False)
+                drop = drops[k]
+            r = g.radius_at(drop[2]) * drop[1]
+            positions.append((g.cx + r * math.cos(drop[0]), drop[2], g.cz + r * math.sin(drop[0])))
+
         for i in coords:
             x, y, z = coords[i]
-
-            if (
-                (x - xr1) ** 2 + (y - yr1) ** 2 + (z - zr1) ** 2 < size_sq
-                or (x - xr2) ** 2 + (y - yr2) ** 2 + (z - zr2) ** 2 < size_sq
-                or (x - xr3) ** 2 + (y - yr3) ** 2 + (z - zr3) ** 2 < size_sq
-            ):
+            if any((x - dx) ** 2 + (y - dy_p) ** 2 + (z - dz) ** 2 < size_sq for dx, dy_p, dz in positions):
                 pixels[i] = color
             else:
                 pixels[i] = decayed_color(pixels[i], decay)
-
-        dy = fall_speed * dt
-        yr1 -= dy
-        yr2 -= dy
-        yr3 -= dy
-
-        if yr1 < y_min:
-            xr1, yr1, zr1 = _new_drop()
-        if yr2 < y_min:
-            xr2, yr2, zr2 = _new_drop()
-        if yr3 < y_min:
-            xr3, yr3, zr3 = _new_drop()
 
         pixels.show()
         time.sleep(0.01)

@@ -2,12 +2,13 @@ import time
 
 import numpy as np
 
-from christmas_tree.common.utils import decayed_color, effect, random_color
+from christmas_tree.common.utils import analyze_tree_geometry, decayed_color, effect, random_color
 
 
 @effect(name="Planar wave")
 def planar_wave(pixels, coords):
-    pts = np.array(list(coords.values()), dtype=np.float64)
+    g = analyze_tree_geometry(coords)
+    pts = g.inlier_pts
 
     def _construct_wave():
         normal = np.random.randn(3)
@@ -16,20 +17,20 @@ def planar_wave(pixels, coords):
         proj = pts @ normal
         p_min, p_max = float(proj.min()), float(proj.max())
         span = max(p_max - p_min, 0.2)
-        wave_width = 0.06 * span
-        speed = 0.65 * span
+        wave_width = 0.08 * span
+        speed = 0.70 * span
         return (
             float(normal[0]),
             float(normal[1]),
             float(normal[2]),
-            p_min - wave_width,
+            p_min,
             p_max + wave_width,
             wave_width,
             speed,
             random_color(),
         )
 
-    decay = 1.5
+    decay = 1.4
     nx, ny, nz, pos, end_pos, wave_width, speed, color = _construct_wave()
     last = time.time()
 

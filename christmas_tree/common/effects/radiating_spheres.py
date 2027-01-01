@@ -1,33 +1,31 @@
+import math
 import time
 
 import numpy as np
 
-from christmas_tree.common.utils import decayed_color, effect, random_color
+from christmas_tree.common.utils import analyze_tree_geometry, decayed_color, effect, random_color
 
 
 @effect(name="Radiating spheres")
 def radiating_spheres(pixels, coords):
-    pts = np.array(list(coords.values()), dtype=np.float64)
-    max_radius = float(np.max(np.sqrt(np.sum(pts * pts, axis=1)))) + 0.05
-    cycle_seconds = 3.0
-
-    decay = 1.01
-    index = 0
-    colors = (
-        random_color(),
-        random_color(),
-    )
+    g = analyze_tree_geometry(coords)
+    cx, cy, cz = g.cx, g.y_mid, g.cz
+    dists = np.sqrt(np.sum((g.inlier_pts - np.array([cx, cy, cz])) ** 2, axis=1))
+    max_radius = max(float(np.max(dists)) + 0.05, 0.5)
+    shell_width = 0.14 * max_radius
+    cycle_seconds = 2.4
+    decay = 1.18
+    color = random_color()
 
     start = time.time()
     while True:
         t = time.time() - start
-        radius = (t / cycle_seconds) * max_radius
-        r2 = radius * radius
-        color = colors[index]
+        radius = (t / cycle_seconds) * (max_radius + shell_width)
 
         for i in coords:
             x, y, z = coords[i]
-            if x * x + y * y + z * z <= r2:
+            d = math.sqrt((x - cx) ** 2 + (y - cy) ** 2 + (z - cz) ** 2)
+            if abs(d - radius) <= shell_width:
                 pixels[i] = color
             else:
                 pixels[i] = decayed_color(pixels[i], decay)
@@ -35,6 +33,6 @@ def radiating_spheres(pixels, coords):
         pixels.show()
         time.sleep(0.01)
 
-        if radius > max_radius:
+        if radius > max_radius + shell_width:
             start = time.time()
-            index = (index + 1) % len(colors)
+            color = random_color()
