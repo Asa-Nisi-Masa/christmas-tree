@@ -201,7 +201,7 @@ Effects can be run from a script with, for example:
 import board
 import neopixel
 
-from christmas_tree.common.effects.colored_wave import colored_wave
+from christmas_tree.common.effects.double_helix import double_helix
 from christmas_tree.common.utils import load_coordinates
 
 pixels = neopixel.NeoPixel(board.D21, 50, auto_write=False, pixel_order=neopixel.RGB, brightness=0.2)
@@ -211,7 +211,7 @@ coords = load_coordinates("coordinates.csv")
 pixels.fill((0, 0, 0))
 pixels.show()
 
-colored_wave(pixels, coords)
+double_helix(pixels, coords)
 ```
 
 or by making requests to a web server. A Flask server is included which allows you to
