@@ -137,6 +137,16 @@ def test_scan_reconstruct_preview_save_backup_and_hot_reload(server_module, tmp_
     assert len(client.get("/coords").get_json()["coords"]) == data["mapped_leds"]
 
 
+def test_home_renders_scan_tab(server_module):
+    client = server_module.app.test_client()
+    res = client.get("/")
+    assert res.status_code == 200
+    html = res.get_data(as_text=True)
+    assert 'id="tab-scan"' in html
+    assert 'id="panel-scan"' in html
+    assert "scan.js" in html
+
+
 def test_ssl_context_detection(server_module, tmp_path, monkeypatch):
     # No certs yet -> None
     assert server_module._get_ssl_context() is None

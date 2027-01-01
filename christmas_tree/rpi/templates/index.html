@@ -34,6 +34,14 @@
                     aria-selected="false"
                     data-tab="draw"
                 >Draw</button>
+                <button
+                    id="tab-scan"
+                    type="button"
+                    class="tab"
+                    role="tab"
+                    aria-selected="false"
+                    data-tab="scan"
+                >Scan</button>
             </nav>
         </header>
 
@@ -137,6 +145,75 @@
                     </div>
                 </div>
             </section>
+
+            <section id="panel-scan" class="scan-section" role="tabpanel" aria-labelledby="tab-scan" hidden>
+                <div class="scan-viewport">
+                    <video id="scan-video" autoplay playsinline muted></video>
+                    <canvas id="scan-overlay" aria-label="Scanner overlay"></canvas>
+                    <div id="scan-status-banner" class="scan-banner" hidden></div>
+                    <div id="scan-camera-message" class="canvas-overlay" hidden>Starting camera...</div>
+                </div>
+
+                <div class="scan-primary-actions">
+                    <button id="scan-capture-btn" type="button" class="btn btn-primary">Scan View</button>
+                    <button id="scan-keep-btn" type="button" class="btn btn-primary" hidden>Keep View</button>
+                    <button id="scan-retake-btn" type="button" class="btn btn-secondary" hidden>Retake</button>
+                </div>
+
+                <div class="draw-controls scan-card">
+                    <div class="scan-summary-row">
+                        <div>
+                            <div class="section-label">Captured Views</div>
+                            <div id="scan-coverage-text" class="section-hint">Take 3–5 scans from different sides of the tree</div>
+                        </div>
+                        <button id="scan-reset-btn" type="button" class="pill-btn pill-btn-danger" hidden>Reset</button>
+                    </div>
+
+                    <div id="scan-views-list" class="scan-views-list"></div>
+
+                    <div class="scan-build-actions">
+                        <button id="scan-preview-btn" type="button" class="btn btn-secondary" disabled>Preview 3D Map</button>
+                        <button id="scan-save-btn" type="button" class="btn btn-primary" disabled>Save &amp; Activate</button>
+                    </div>
+                </div>
+
+                <div id="scan-preview-card" class="draw-controls scan-card" hidden>
+                    <div class="control-label-row">
+                        <span class="section-label">3D Preview</span>
+                        <span id="scan-preview-stats" class="section-hint"></span>
+                    </div>
+                    <div class="canvas-wrap scan-preview-wrap">
+                        <canvas id="scan-preview-canvas" aria-label="Reconstructed 3D tree preview"></canvas>
+                    </div>
+                    <div class="control-row">
+                        <div class="control-label-row">
+                            <label for="scan-rotate-slider" class="section-label">Rotate</label>
+                            <span id="scan-rotate-value" class="control-value">0&deg;</span>
+                        </div>
+                        <input id="scan-rotate-slider" class="slider" type="range" min="0" max="360" step="1" value="0">
+                    </div>
+                </div>
+
+                <details class="draw-controls scan-card scan-settings">
+                    <summary class="section-label">Scan Settings</summary>
+                    <div class="scan-settings-body">
+                        <div class="control-row">
+                            <div class="control-label-row">
+                                <label for="scan-brightness-slider" class="section-label">LED Brightness</label>
+                                <span id="scan-brightness-value" class="control-value">120</span>
+                            </div>
+                            <input id="scan-brightness-slider" class="slider" type="range" min="40" max="255" step="5" value="120">
+                        </div>
+                        <div class="control-row">
+                            <div class="control-label-row">
+                                <label for="scan-settle-slider" class="section-label">Frame Settle Delay</label>
+                                <span id="scan-settle-value" class="control-value">160ms</span>
+                            </div>
+                            <input id="scan-settle-slider" class="slider" type="range" min="80" max="350" step="10" value="160">
+                        </div>
+                    </div>
+                </details>
+            </section>
         </main>
     </div>
 
@@ -150,6 +227,7 @@
     </footer>
 
     <script src="{{ url_for('static', filename='draw.js') }}" defer></script>
+    <script src="{{ url_for('static', filename='scan.js') }}" defer></script>
     <script src="{{ url_for('static', filename='app.js') }}" defer></script>
 </body>
 </html>

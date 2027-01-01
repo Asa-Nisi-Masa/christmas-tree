@@ -6,6 +6,7 @@
     const tabButtons = Array.from(document.querySelectorAll(".tab"));
     const panelEffects = document.getElementById("panel-effects");
     const panelDraw = document.getElementById("panel-draw");
+    const panelScan = document.getElementById("panel-scan");
     const effectsActionBar = document.getElementById("effects-action-bar");
     const effectCards = Array.from(document.querySelectorAll(".effect-card"));
     const offBtn = document.getElementById("off-btn");
@@ -162,14 +163,28 @@
           })
         : null;
 
-    function switchTab(tabName) {
-        activeTab = tabName;
-        const showDraw = tabName === "draw";
+    const scanner = window.createTreeScanner
+        ? window.createTreeScanner({
+              showToast,
+              onCoordsSaved() {
+                  if (drawer) drawer.reloadCoords();
+                  fetchStatus(true);
+              },
+          })
+        : null;
 
-        panelEffects.hidden = showDraw;
+    function switchTab(tabName) {
+        const prevTab = activeTab;
+        activeTab = tabName;
+        const showEffects = tabName === "effects";
+        const showDraw = tabName === "draw";
+        const showScan = tabName === "scan";
+
+        panelEffects.hidden = !showEffects;
         panelDraw.hidden = !showDraw;
-        effectsActionBar.hidden = showDraw;
-        document.body.classList.toggle("mode-draw", showDraw);
+        panelScan.hidden = !showScan;
+        effectsActionBar.hidden = !showEffects;
+        document.body.classList.toggle("mode-draw", !showEffects);
 
         for (const btn of tabButtons) {
             const isActive = btn.dataset.tab === tabName;
@@ -177,8 +192,14 @@
             btn.setAttribute("aria-selected", String(isActive));
         }
 
+        if (prevTab === "scan" && !showScan && scanner) {
+            scanner.deactivate();
+        }
         if (showDraw && drawer) {
             drawer.activate();
+        }
+        if (showScan && scanner) {
+            scanner.activate();
         }
     }
 

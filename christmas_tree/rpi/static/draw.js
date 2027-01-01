@@ -442,6 +442,12 @@ window.createTreeDrawer = function createTreeDrawer({ showToast, onDrawStateChan
             loadCoords();
             requestAnimationFrame(resizeCanvas);
         },
+        reloadCoords() {
+            loaded = false;
+            leds = [];
+            pixelColors.clear();
+            pendingUpdates.clear();
+        },
         clearLocal() {
             stopFadeLoop();
             pixelColors.clear();

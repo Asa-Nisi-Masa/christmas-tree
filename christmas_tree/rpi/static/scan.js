@@ -1,0 +1,551 @@
+window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved }) {
+    const MAX_CAPTURE_DIM = 640;
+    const MIN_ON_DIFF = 25;
+    const MIN_BIT_DIFF = 10;
+    const MAX_CLUSTER_STD = 20;
+
+    const video = document.getElementById("scan-video");
+    const overlayCanvas = document.getElementById("scan-overlay");
+    const overlayCtx = overlayCanvas.getContext("2d");
+    const statusBanner = document.getElementById("scan-status-banner");
+    const cameraMessage = document.getElementById("scan-camera-message");
+
+    const captureBtn = document.getElementById("scan-capture-btn");
+    const keepBtn = document.getElementById("scan-keep-btn");
+    const retakeBtn = document.getElementById("scan-retake-btn");
+    const resetBtn = document.getElementById("scan-reset-btn");
+    const coverageText = document.getElementById("scan-coverage-text");
+    const viewsListEl = document.getElementById("scan-views-list");
+
+    const previewBtn = document.getElementById("scan-preview-btn");
+    const saveBtn = document.getElementById("scan-save-btn");
+    const previewCard = document.getElementById("scan-preview-card");
+    const previewStats = document.getElementById("scan-preview-stats");
+    const previewCanvas = document.getElementById("scan-preview-canvas");
+    const previewCtx = previewCanvas.getContext("2d");
+    const rotateSlider = document.getElementById("scan-rotate-slider");
+    const rotateValue = document.getElementById("scan-rotate-value");
+
+    const brightnessSlider = document.getElementById("scan-brightness-slider");
+    const brightnessValue = document.getElementById("scan-brightness-value");
+    const settleSlider = document.getElementById("scan-settle-slider");
+    const settleValue = document.getElementById("scan-settle-value");
+
+    const offscreen = document.createElement("canvas");
+    const offCtx = offscreen.getContext("2d", { willReadFrequently: true });
+
+    let stream = null;
+    let config = null;
+    let isScanning = false;
+    let isReconstructing = false;
+    let pendingView = null; // { width, height, points: [[id, x, y], ...] }
+    let savedViews = []; // array of kept views
+    let nextViewNum = 1;
+    let previewCoords = null; // [[id, x, y, z], ...]
+    let previewBounds = { yMin: -1, yMax: 1, r95: 1 };
+    let previewAngleDeg = 0;
+
+    function popcount(n) {
+        let count = 0;
+        let x = n;
+        while (x > 0) {
+            count += x & 1;
+            x >>= 1;
+        }
+        return count;
+    }
+
+    function sleep(ms) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    function nextAnimationFrame() {
+        return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+    }
+
+    function setBanner(text) {
+        if (!text) {
+            statusBanner.hidden = true;
+            statusBanner.textContent = "";
+        } else {
+            statusBanner.textContent = text;
+            statusBanner.hidden = false;
+        }
+    }
+
+    function clearOverlay() {
+        overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+    }
+
+    async function ensureConfig() {
+        if (config) return config;
+        const res = await fetch("/scan/config", { cache: "no-store" });
+        if (!res.ok) throw new Error(`Failed to load scan config (HTTP ${res.status})`);
+        config = await res.json();
+        return config;
+    }
+
+    async function startCamera() {
+        if (stream) return;
+
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            const isHttp = window.location.protocol === "http:" && window.location.hostname !== "localhost";
+            cameraMessage.textContent = isHttp
+                ? "Camera requires HTTPS. Run ./setup_https.sh on the Pi, restart the server, and open https://..."
+                : "Camera API is not available in this browser.";
+            cameraMessage.hidden = false;
+            captureBtn.disabled = true;
+            return;
+        }
+
+        cameraMessage.textContent = "Starting camera...";
+        cameraMessage.hidden = false;
+
+        try {
+            stream = await navigator.mediaDevices.getUserMedia({
+                video: {
+                    facingMode: { ideal: "environment" },
+                    width: { ideal: 1280 },
+                    height: { ideal: 720 },
+                },
+                audio: false,
+            });
+            video.srcObject = stream;
+            await video.play();
+            cameraMessage.hidden = true;
+            captureBtn.disabled = false;
+        } catch (err) {
+            cameraMessage.textContent = `Camera error: ${err.message}`;
+            cameraMessage.hidden = false;
+            captureBtn.disabled = true;
+        }
+    }
+
+    function stopCamera() {
+        if (!stream) return;
+        for (const track of stream.getTracks()) {
+            track.stop();
+        }
+        stream = null;
+        video.srcObject = null;
+    }
+
+    async function sendPattern(payload) {
+        const res = await fetch("/scan/pattern", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            throw new Error(data.error || `Pattern HTTP ${res.status}`);
+        }
+    }
+
+    function grabLuminanceFrame(capW, capH) {
+        offCtx.drawImage(video, 0, 0, capW, capH);
+        const imgData = offCtx.getImageData(0, 0, capW, capH);
+        const rgba = imgData.data;
+        const luma = new Uint8Array(capW * capH);
+        for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
+            luma[i] = (rgba[p] * 77 + rgba[p + 1] * 150 + rgba[p + 2] * 29) >> 8;
+        }
+        return { luma, imgData };
+    }
+
+    function decodeCapturedFrames(offLuma, onLuma, bitHi, bitLo, capW, capH, totalLeds, idBits) {
+        const nBits = idBits + 1;
+        const sumX = new Float64Array(totalLeds);
+        const sumY = new Float64Array(totalLeds);
+        const sumX2 = new Float64Array(totalLeds);
+        const sumY2 = new Float64Array(totalLeds);
+        const sumW = new Float64Array(totalLeds);
+        const counts = new Int32Array(totalLeds);
+
+        for (let y = 0; y < capH; y++) {
+            const rowOff = y * capW;
+            for (let x = 0; x < capW; x++) {
+                const idx = rowOff + x;
+                const diff = onLuma[idx] - offLuma[idx];
+                if (diff < MIN_ON_DIFF) continue;
+
+                let ledId = 0;
+                let parityBit = 0;
+                let valid = true;
+
+                for (let b = 0; b < nBits; b++) {
+                    const delta = bitHi[b][idx] - bitLo[b][idx];
+                    if (delta >= MIN_BIT_DIFF) {
+                        if (b < idBits) {
+                            ledId |= 1 << b;
+                        } else {
+                            parityBit = 1;
+                        }
+                    } else if (delta <= -MIN_BIT_DIFF) {
+                        // bit is 0
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+
+                if (!valid || ledId >= totalLeds) continue;
+                if ((popcount(ledId) & 1) !== parityBit) continue;
+
+                sumX[ledId] += x * diff;
+                sumY[ledId] += y * diff;
+                sumX2[ledId] += x * x * diff;
+                sumY2[ledId] += y * y * diff;
+                sumW[ledId] += diff;
+                counts[ledId] += 1;
+            }
+        }
+
+        const points = [];
+        for (let id = 0; id < totalLeds; id++) {
+            if (counts[id] < 1 || sumW[id] <= 0) continue;
+            const w = sumW[id];
+            const cx = sumX[id] / w;
+            const cy = sumY[id] / w;
+            if (counts[id] > 1) {
+                const varXY = Math.max(0, sumX2[id] / w - cx * cx) + Math.max(0, sumY2[id] / w - cy * cy);
+                if (Math.sqrt(varXY) > MAX_CLUSTER_STD) continue;
+            }
+            points.push([id, Number(cx.toFixed(2)), Number(cy.toFixed(2))]);
+        }
+        return points;
+    }
+
+    function drawDetectionOverlay(onImgData, points, capW, capH) {
+        overlayCanvas.width = capW;
+        overlayCanvas.height = capH;
+        overlayCtx.putImageData(onImgData, 0, 0);
+
+        overlayCtx.fillStyle = "rgba(13, 17, 23, 0.28)";
+        overlayCtx.fillRect(0, 0, capW, capH);
+
+        for (const [, px, py] of points) {
+            overlayCtx.beginPath();
+            overlayCtx.arc(px, py, 4.2, 0, Math.PI * 2);
+            overlayCtx.fillStyle = "rgba(63, 185, 80, 0.9)";
+            overlayCtx.fill();
+            overlayCtx.lineWidth = 1;
+            overlayCtx.strokeStyle = "#ffffff";
+            overlayCtx.stroke();
+        }
+    }
+
+    function updateViewsUI() {
+        viewsListEl.innerHTML = "";
+
+        for (const view of savedViews) {
+            const chip = document.createElement("span");
+            chip.className = "scan-view-chip";
+            chip.textContent = `View ${view.label} · ${view.points.length} LEDs`;
+
+            const removeBtn = document.createElement("button");
+            removeBtn.type = "button";
+            removeBtn.className = "scan-view-remove";
+            removeBtn.setAttribute("aria-label", `Remove View ${view.label}`);
+            removeBtn.textContent = "\u00D7";
+            removeBtn.addEventListener("click", () => {
+                savedViews = savedViews.filter((v) => v.label !== view.label);
+                invalidatePreview();
+                updateViewsUI();
+            });
+
+            chip.appendChild(removeBtn);
+            viewsListEl.appendChild(chip);
+        }
+
+        const totalLeds = config ? config.total_leds : 500;
+        if (savedViews.length === 0) {
+            coverageText.textContent = "Take 3–5 scans from different sides of the tree";
+        } else if (savedViews.length === 1) {
+            coverageText.textContent = `1 view (${savedViews[0].points.length} / ${totalLeds} LEDs) — scan 2+ more sides for 3D`;
+        } else {
+            const seenCounts = new Map();
+            for (const v of savedViews) {
+                for (const [id] of v.points) {
+                    seenCounts.set(id, (seenCounts.get(id) || 0) + 1);
+                }
+            }
+            let multiView = 0;
+            for (const c of seenCounts.values()) {
+                if (c >= 2) multiView++;
+            }
+            coverageText.textContent = `${savedViews.length} views · ${multiView} / ${totalLeds} LEDs seen in \u22652 views`;
+        }
+
+        resetBtn.hidden = savedViews.length === 0;
+        previewBtn.disabled = savedViews.length === 0 || isScanning || isReconstructing;
+        saveBtn.disabled = !previewCoords || savedViews.length === 0 || isScanning || isReconstructing;
+    }
+
+    function invalidatePreview() {
+        previewCoords = null;
+        previewCard.hidden = true;
+        saveBtn.disabled = true;
+    }
+
+    function setReviewMode(active) {
+        captureBtn.hidden = active;
+        keepBtn.hidden = !active;
+        retakeBtn.hidden = !active;
+    }
+
+    async function runScanView() {
+        if (isScanning || !stream) return;
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        if (!vw || !vh) {
+            showToast("Camera is not ready yet.", true);
+            return;
+        }
+
+        isScanning = true;
+        captureBtn.disabled = true;
+        previewBtn.disabled = true;
+        saveBtn.disabled = true;
+        clearOverlay();
+
+        const scale = Math.min(1, MAX_CAPTURE_DIM / Math.max(vw, vh));
+        const capW = Math.round(vw * scale);
+        const capH = Math.round(vh * scale);
+        offscreen.width = capW;
+        offscreen.height = capH;
+
+        const brightness = Number(brightnessSlider.value) || 120;
+        const settleMs = Number(settleSlider.value) || 160;
+
+        try {
+            const cfg = await ensureConfig();
+            const seq = cfg.sequence;
+            const nBits = cfg.code_bits;
+
+            let offLuma = null;
+            let onLuma = null;
+            let onImgData = null;
+            const bitHi = new Array(nBits);
+            const bitLo = new Array(nBits);
+
+            for (let i = 0; i < seq.length; i++) {
+                const step = seq[i];
+                setBanner(`Hold steady · ${i + 1} / ${seq.length}`);
+
+                await sendPattern({ ...step, brightness });
+                await sleep(settleMs);
+                await nextAnimationFrame();
+
+                const { luma, imgData } = grabLuminanceFrame(capW, capH);
+                if (step.kind === "off") {
+                    offLuma = luma;
+                } else if (step.kind === "on") {
+                    onLuma = luma;
+                    onImgData = imgData;
+                } else if (step.kind === "bit") {
+                    if (step.value === 1) {
+                        bitHi[step.bit] = luma;
+                    } else {
+                        bitLo[step.bit] = luma;
+                    }
+                }
+            }
+
+            setBanner("Decoding LEDs...");
+            const points = decodeCapturedFrames(
+                offLuma,
+                onLuma,
+                bitHi,
+                bitLo,
+                capW,
+                capH,
+                cfg.total_leds,
+                cfg.id_bits
+            );
+
+            drawDetectionOverlay(onImgData, points, capW, capH);
+            pendingView = { width: capW, height: capH, points };
+            setBanner(`Detected ${points.length} / ${cfg.total_leds} LEDs — Keep or Retake`);
+            setReviewMode(true);
+        } catch (err) {
+            clearOverlay();
+            setBanner("");
+            showToast(`Scan failed: ${err.message}`, true);
+        } finally {
+            sendPattern({ kind: "off" }).catch(() => {});
+            isScanning = false;
+            captureBtn.disabled = !stream;
+            updateViewsUI();
+        }
+    }
+
+    function computePreviewBounds(rawCoords) {
+        const ys = rawCoords.map((c) => c[2]);
+        const rs = rawCoords.map((c) => Math.hypot(c[1], c[3])).sort((a, b) => a - b);
+        const yMin = Math.min(...ys);
+        const yMax = Math.max(...ys);
+        const p95Idx = Math.min(rs.length - 1, Math.floor(rs.length * 0.95));
+        const r95 = rs[p95Idx] || 1;
+        return { yMin, yMax, r95 };
+    }
+
+    function renderPreview() {
+        if (!previewCoords || !previewCoords.length) return;
+
+        const rect = previewCanvas.getBoundingClientRect();
+        if (rect.width === 0 || rect.height === 0) return;
+
+        const dpr = window.devicePixelRatio || 1;
+        const w = rect.width;
+        const h = rect.height;
+        previewCanvas.width = Math.round(w * dpr);
+        previewCanvas.height = Math.round(h * dpr);
+        previewCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        previewCtx.clearRect(0, 0, w, h);
+
+        const rad = (previewAngleDeg * Math.PI) / 180;
+        const cos = Math.cos(rad);
+        const sin = Math.sin(rad);
+
+        const padY = h * 0.08;
+        const usableH = h - 2 * padY;
+        const ySpan = previewBounds.yMax - previewBounds.yMin || 1;
+        const maxHalfW = Math.min(w * 0.42, usableH * 0.44);
+
+        const projected = previewCoords.map(([id, x, y, z]) => {
+            const rx = x * cos - z * sin;
+            const rz = x * sin + z * cos;
+            const sx = w / 2 + (rx / previewBounds.r95) * maxHalfW;
+            const sy = h - padY - ((y - previewBounds.yMin) / ySpan) * usableH;
+            const t = (y - previewBounds.yMin) / ySpan;
+            return { id, sx, sy, rz, t };
+        });
+
+        projected.sort((a, b) => a.rz - b.rz);
+        const depthThreshold = -0.08 * previewBounds.r95;
+
+        for (const pt of projected) {
+            const isFront = pt.rz >= depthThreshold;
+            const hue = Math.round(130 + pt.t * 95);
+            const alpha = isFront ? 0.92 : 0.35;
+            previewCtx.beginPath();
+            previewCtx.arc(pt.sx, pt.sy, isFront ? 3.5 : 2.2, 0, Math.PI * 2);
+            previewCtx.fillStyle = `hsla(${hue}, 85%, 62%, ${alpha})`;
+            previewCtx.fill();
+        }
+    }
+
+    async function runReconstruct(shouldSave) {
+        if (isReconstructing || savedViews.length === 0) return;
+        isReconstructing = true;
+        previewBtn.disabled = true;
+        saveBtn.disabled = true;
+
+        try {
+            const res = await fetch("/scan/reconstruct", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    views: savedViews.map((v) => ({
+                        width: v.width,
+                        height: v.height,
+                        points: v.points,
+                    })),
+                    save: shouldSave,
+                }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                throw new Error(data.error || `HTTP ${res.status}`);
+            }
+
+            previewCoords = data.coords || [];
+            if (previewCoords.length > 0) {
+                previewBounds = computePreviewBounds(previewCoords);
+                previewCard.hidden = false;
+                previewStats.textContent =
+                    `${data.mapped_leds}/${data.total_leds} LEDs · ` +
+                    `${data.num_views_used}/${data.num_views_total} views · ` +
+                    `err ${data.median_reprojection_error_px}px`;
+                requestAnimationFrame(renderPreview);
+            }
+
+            if (shouldSave) {
+                const backupNote = data.backup_path ? " (previous map backed up)" : "";
+                showToast(`Saved ${data.mapped_leds} LED coordinates${backupNote}!`);
+                if (onCoordsSaved) onCoordsSaved();
+            } else {
+                showToast(`Reconstructed ${data.mapped_leds} LEDs — inspect preview and save when ready.`);
+            }
+        } catch (err) {
+            showToast(`Reconstruction failed: ${err.message}`, true);
+        } finally {
+            isReconstructing = false;
+            updateViewsUI();
+        }
+    }
+
+    captureBtn.addEventListener("click", runScanView);
+
+    keepBtn.addEventListener("click", () => {
+        if (pendingView) {
+            savedViews.push({ ...pendingView, label: nextViewNum++ });
+            pendingView = null;
+            invalidatePreview();
+        }
+        clearOverlay();
+        setBanner("");
+        setReviewMode(false);
+        updateViewsUI();
+    });
+
+    retakeBtn.addEventListener("click", () => {
+        pendingView = null;
+        clearOverlay();
+        setBanner("");
+        setReviewMode(false);
+    });
+
+    resetBtn.addEventListener("click", () => {
+        savedViews = [];
+        nextViewNum = 1;
+        pendingView = null;
+        invalidatePreview();
+        clearOverlay();
+        setBanner("");
+        setReviewMode(false);
+        updateViewsUI();
+    });
+
+    previewBtn.addEventListener("click", () => runReconstruct(false));
+    saveBtn.addEventListener("click", () => runReconstruct(true));
+
+    rotateSlider.addEventListener("input", () => {
+        previewAngleDeg = Number(rotateSlider.value);
+        rotateValue.textContent = `${previewAngleDeg}\u00B0`;
+        renderPreview();
+    });
+
+    brightnessSlider.addEventListener("input", () => {
+        brightnessValue.textContent = brightnessSlider.value;
+    });
+
+    settleSlider.addEventListener("input", () => {
+        settleValue.textContent = `${settleSlider.value}ms`;
+    });
+
+    window.addEventListener("resize", () => {
+        if (previewCoords && !previewCard.hidden) renderPreview();
+    });
+
+    return {
+        activate() {
+            ensureConfig().then(updateViewsUI).catch(() => {});
+            startCamera();
+        },
+        deactivate() {
+            stopCamera();
+        },
+    };
+};
