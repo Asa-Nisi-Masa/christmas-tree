@@ -218,6 +218,74 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
         return [bestDx, bestDy];
     }
 
+    function estimateShiftField(frameLuma, offLuma, refXs, refYs, refWs, capW, capH) {
+        const [gDx, gDy] = estimateFrameShift(frameLuma, offLuma, refXs, refYs, refWs, capW, capH);
+
+        // Refine shift independently in 4 quadrants (+/- 3px around global shift)
+        // to compensate for wrist roll, pitch, breathing zoom, and rolling shutter.
+        const midX = capW * 0.5;
+        const midY = capH * 0.5;
+        const qAnchors = [[], [], [], []]; // 0:TL, 1:TR, 2:BL, 3:BR
+        for (let i = 0; i < refXs.length; i++) {
+            const q = (refYs[i] >= midY ? 2 : 0) + (refXs[i] >= midX ? 1 : 0);
+            qAnchors[q].push(i);
+        }
+
+        const localShifts = [
+            [gDx, gDy],
+            [gDx, gDy],
+            [gDx, gDy],
+            [gDx, gDy],
+        ];
+        const LOCAL_RADIUS = 3;
+
+        for (let q = 0; q < 4; q++) {
+            const idxs = qAnchors[q];
+            if (idxs.length < 12) continue;
+
+            let bestDx = gDx;
+            let bestDy = gDy;
+            let bestScore = -1;
+
+            for (let dy = gDy - LOCAL_RADIUS; dy <= gDy + LOCAL_RADIUS; dy++) {
+                for (let dx = gDx - LOCAL_RADIUS; dx <= gDx + LOCAL_RADIUS; dx++) {
+                    let score = 0;
+                    for (let k = 0; k < idxs.length; k++) {
+                        const i = idxs[k];
+                        const sx = refXs[i] + dx;
+                        const sy = refYs[i] + dy;
+                        if (sx >= 0 && sx < capW && sy >= 0 && sy < capH) {
+                            const idx = sy * capW + sx;
+                            const v = frameLuma[idx] - offLuma[idx];
+                            if (v > 0) score += v * refWs[i];
+                        }
+                    }
+                    if (score > bestScore) {
+                        bestScore = score;
+                        bestDx = dx;
+                        bestDy = dy;
+                    }
+                }
+            }
+            localShifts[q] = [bestDx, bestDy];
+        }
+
+        return localShifts;
+    }
+
+    function evalShiftField(field, x, y, capW, capH) {
+        // Bilinearly interpolate between the 4 quadrant centers (0.25..0.75 of W/H)
+        const u = Math.max(0, Math.min(1, (x / capW - 0.25) * 2));
+        const v = Math.max(0, Math.min(1, (y / capH - 0.25) * 2));
+        const [dx00, dy00] = field[0];
+        const [dx10, dy10] = field[1];
+        const [dx01, dy01] = field[2];
+        const [dx11, dy11] = field[3];
+        const dx = (1 - v) * ((1 - u) * dx00 + u * dx10) + v * ((1 - u) * dx01 + u * dx11);
+        const dy = (1 - v) * ((1 - u) * dy00 + u * dy10) + v * ((1 - u) * dy01 + u * dy11);
+        return [Math.round(dx), Math.round(dy)];
+    }
+
     function sampleSmooth(luma, x, y, capW, capH) {
         const cx = x < 0 ? 0 : x >= capW ? capW - 1 : x;
         const cy = y < 0 ? 0 : y >= capH ? capH - 1 : y;
@@ -265,23 +333,23 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
             refYs[i] = anchors[i][2];
         }
 
-        // Align every unique captured frame once (cache by luma buffer identity for RGB groups)
+        // Align every unique captured frame once with 2x2 local shift field (cache by luma buffer)
         const shiftCache = new Map();
-        function getShift(frameLuma) {
+        function getShiftField(frameLuma) {
             if (!shiftCache.has(frameLuma)) {
                 shiftCache.set(
                     frameLuma,
-                    estimateFrameShift(frameLuma, offLuma, refXs, refYs, refWs, capW, capH)
+                    estimateShiftField(frameLuma, offLuma, refXs, refYs, refWs, capW, capH)
                 );
             }
             return shiftCache.get(frameLuma);
         }
 
-        const hiShifts = new Array(nBits);
-        const loShifts = new Array(nBits);
+        const hiFields = new Array(nBits);
+        const loFields = new Array(nBits);
         for (let b = 0; b < nBits; b++) {
-            hiShifts[b] = getShift(bitEntries[b].hiLuma);
-            loShifts[b] = getShift(bitEntries[b].loLuma);
+            hiFields[b] = getShiftField(bitEntries[b].hiLuma);
+            loFields[b] = getShiftField(bitEntries[b].loLuma);
         }
 
         const sumX = new Float64Array(totalLeds);
@@ -301,8 +369,8 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
             let valid = true;
 
             for (let b = 0; b < nBits; b++) {
-                const [dxHi, dyHi] = hiShifts[b];
-                const [dxLo, dyLo] = loShifts[b];
+                const [dxHi, dyHi] = evalShiftField(hiFields[b], x, y, capW, capH);
+                const [dxLo, dyLo] = evalShiftField(loFields[b], x, y, capW, capH);
                 const hiVal = sampleSmooth(bitEntries[b].hiPlane, x + dxHi, y + dyHi, capW, capH);
                 const loVal = sampleSmooth(bitEntries[b].loPlane, x + dxLo, y + dyLo, capW, capH);
                 const delta = hiVal - loVal;
