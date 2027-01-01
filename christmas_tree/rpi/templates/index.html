@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Christmas Tree</title>
-    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css', v=asset_v) }}">
 </head>
 <body>
     <div class="app">
@@ -226,8 +226,8 @@
         </div>
     </footer>
 
-    <script src="{{ url_for('static', filename='draw.js') }}" defer></script>
-    <script src="{{ url_for('static', filename='scan.js') }}" defer></script>
-    <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+    <script src="{{ url_for('static', filename='draw.js', v=asset_v) }}" defer></script>
+    <script src="{{ url_for('static', filename='scan.js', v=asset_v) }}" defer></script>
+    <script src="{{ url_for('static', filename='app.js', v=asset_v) }}" defer></script>
 </body>
 </html>

@@ -64,11 +64,12 @@ else:
     state.set_coords(load_coordinates(PATH_SAVE))
 
 app = Flask(__name__)
+ASSET_VERSION = str(int(time.time()))
 
 
 @app.route("/")
 def home():
-    return render_template("index.html", effects=effect_registry.get_display_names())
+    return render_template("index.html", effects=effect_registry.get_display_names(), asset_v=ASSET_VERSION)
 
 
 @app.route("/ping")
