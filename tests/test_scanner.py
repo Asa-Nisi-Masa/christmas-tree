@@ -118,27 +118,32 @@ def _make_synthetic_cone_tree(n_leds: int = 500, seed: int = 123) -> Dict[int, n
 
 def test_encoding_bit_counts_and_uniqueness():
     assert num_id_bits(500) == 9
-    assert num_code_bits(500) == 10
+    assert num_code_bits(500) == 12
     seq_rgb = get_scan_sequence(500, rgb=True)
+    # 9 ID bits + 3 check bits = 12 bits -> still 4 RGB pairs + OFF/ON = 10 frames!
     assert len(seq_rgb) == 10
     assert seq_rgb[0] == {"kind": "off"}
     assert seq_rgb[1] == {"kind": "on"}
     assert seq_rgb[2] == {"kind": "rgb_bit", "group": 0, "bits": [0, 1, 2], "value": 1}
+    assert seq_rgb[-2] == {"kind": "rgb_bit", "group": 3, "bits": [9, 10, 11], "value": 1}
 
     seq_mono = get_scan_sequence(500, rgb=False)
-    assert len(seq_mono) == 22
+    assert len(seq_mono) == 26
 
     id_bits = num_id_bits(500)
+    n_bits = num_code_bits(500)
     codes = set()
     for i in range(500):
-        code = tuple(led_bit(i, b, id_bits) for b in range(id_bits + 1))
+        code = tuple(led_bit(i, b, id_bits) for b in range(n_bits))
         codes.add(code)
-        # Even parity check
+        # Verify all 3 parity check bits (all, even-indexed, odd-indexed)
         assert sum(code[:id_bits]) % 2 == code[id_bits]
+        assert sum(code[b] for b in range(0, id_bits, 2)) % 2 == code[id_bits + 1]
+        assert sum(code[b] for b in range(1, id_bits, 2)) % 2 == code[id_bits + 2]
     assert len(codes) == 500
 
     # Complementary masks are exact opposites and roughly balanced
-    for b in range(id_bits + 1):
+    for b in range(n_bits):
         m1 = get_pattern_mask(500, b, 1)
         m0 = get_pattern_mask(500, b, 0)
         assert all(a != c for a, c in zip(m1, m0))
@@ -182,14 +187,22 @@ def test_decode_frames_recovers_centroids_and_rejects_corrupted_parity():
         bit_hi.append(render_mask(hi_ids))
         bit_lo.append(render_mask(lo_ids))
 
-    # Corrupt bit 0 for LED 5 by swapping hi/lo around its position -> parity should reject it!
+    # Corrupt bit 0 for LED 5 at full strength -> should be rejected
     cx5, cy5 = true_pos[5]
-    patch = ((xx - cx5) ** 2 + (yy - cy5) ** 2) < 25.0
-    bit_hi[0][patch], bit_lo[0][patch] = bit_lo[0][patch].copy(), bit_hi[0][patch].copy()
+    patch5 = ((xx - cx5) ** 2 + (yy - cy5) ** 2) < 25.0
+    bit_hi[0][patch5], bit_lo[0][patch5] = bit_lo[0][patch5].copy(), bit_hi[0][patch5].copy()
+
+    # Erase bit 2 for LED 12 (equal hi/lo -> delta ~ 0) -> soft-decision should recover it!
+    cx12, cy12 = true_pos[12]
+    patch12 = ((xx - cx12) ** 2 + (yy - cy12) ** 2) < 25.0
+    mid12 = 0.5 * (bit_hi[2][patch12] + bit_lo[2][patch12])
+    bit_hi[2][patch12] = mid12
+    bit_lo[2][patch12] = mid12
 
     detected = decode_frames(off_frame, on_frame, bit_hi, bit_lo, total_leds)
 
-    assert 5 not in detected  # parity caught the single-bit flip
+    assert 5 not in detected  # parity caught full-strength single-bit corruption
+    assert 12 in detected  # soft-decision recovered the erased/weak bit
     assert len(detected) == 39
     for lid, (tx, ty) in true_pos.items():
         if lid == 5:

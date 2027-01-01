@@ -23,6 +23,9 @@ import numpy as np
 # ---------------------------------------------------------------------------
 
 
+NUM_CHECK_BITS = 3
+
+
 def num_id_bits(total_leds: int) -> int:
     """Number of binary bits required to uniquely represent 0..total_leds-1."""
     if total_leds <= 1:
@@ -31,20 +34,30 @@ def num_id_bits(total_leds: int) -> int:
 
 
 def num_code_bits(total_leds: int) -> int:
-    """Total code bits: ID bits + 1 even-parity bit."""
-    return num_id_bits(total_leds) + 1
+    """Total code bits: ID bits + 3 parity check bits (all, even-index, odd-index).
+
+    For 500 LEDs, 9 ID bits + 3 check bits = 12 bits, which packs cleanly into
+    4 RGB frames (10 frames total including OFF/ON) with zero extra flashes.
+    """
+    return num_id_bits(total_leds) + NUM_CHECK_BITS
 
 
 def led_bit(led_id: int, bit_index: int, id_bits: int) -> int:
     """Return bit `bit_index` (0 or 1) for `led_id`.
 
-    Indices `0 .. id_bits - 1` are the binary bits of `led_id`; index `id_bits`
-    is an even parity bit (`popcount(led_id) & 1`).
+    - `0 .. id_bits - 1`: binary bits of `led_id`
+    - `id_bits + 0`: even parity of all ID bits
+    - `id_bits + 1`: even parity of even-indexed ID bits (0, 2, 4, ...)
+    - `id_bits + 2`: even parity of odd-indexed ID bits (1, 3, 5, ...)
     """
     if bit_index < id_bits:
         return (led_id >> bit_index) & 1
     if bit_index == id_bits:
         return led_id.bit_count() & 1
+    if bit_index == id_bits + 1:
+        return (led_id & 0x55555555).bit_count() & 1
+    if bit_index == id_bits + 2:
+        return (led_id & 0xAAAAAAAA).bit_count() & 1
     raise ValueError(f"bit_index {bit_index} out of range for id_bits={id_bits}")
 
 
@@ -165,6 +178,138 @@ def _sample_shifted_smooth(frame: np.ndarray, ys: np.ndarray, xs: np.ndarray, dx
     ) * 0.125
 
 
+def _select_peak_anchors(
+    diff: np.ndarray,
+    min_on_diff: float,
+    max_anchors: int = 300,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Select local-maximum bright pixels spread across the frame for shake alignment."""
+    H, W = diff.shape
+    if H < 3 or W < 3:
+        ys, xs = np.nonzero(diff >= min_on_diff)
+        return xs, ys, diff[ys, xs]
+
+    center = diff[1:-1, 1:-1]
+    is_peak = (
+        (center >= min_on_diff)
+        & (center >= diff[:-2, :-2])
+        & (center >= diff[:-2, 1:-1])
+        & (center >= diff[:-2, 2:])
+        & (center >= diff[1:-1, :-2])
+        & (center >= diff[1:-1, 2:])
+        & (center >= diff[2:, :-2])
+        & (center >= diff[2:, 1:-1])
+        & (center >= diff[2:, 2:])
+    )
+    py, px = np.nonzero(is_peak)
+    if py.size == 0:
+        ys, xs = np.nonzero(diff >= min_on_diff)
+        return xs[:max_anchors], ys[:max_anchors], diff[ys[:max_anchors], xs[:max_anchors]]
+
+    py = py + 1
+    px = px + 1
+    pw = diff[py, px]
+    if pw.size > max_anchors:
+        top = np.argpartition(pw, -max_anchors)[-max_anchors:]
+        px, py, pw = px[top], py[top], pw[top]
+    return px, py, pw
+
+
+def _check_code_valid(bits: np.ndarray, id_bits: int, total_leds: int) -> Optional[int]:
+    """Return `led_id` if all 3 check bits match and `led_id < total_leds`, else None."""
+    led_id = 0
+    for b in range(id_bits):
+        if bits[b]:
+            led_id |= 1 << b
+    if led_id >= total_leds:
+        return None
+    if (led_id.bit_count() & 1) != int(bits[id_bits]):
+        return None
+    if ((led_id & 0x55555555).bit_count() & 1) != int(bits[id_bits + 1]):
+        return None
+    if ((led_id & 0xAAAAAAAA).bit_count() & 1) != int(bits[id_bits + 2]):
+        return None
+    return led_id
+
+
+def _soft_decode_pixels(
+    deltas: np.ndarray,
+    ys: np.ndarray,
+    xs: np.ndarray,
+    weights: np.ndarray,
+    id_bits: int,
+    total_leds: int,
+    *,
+    min_bit_diff: float,
+    min_pixels: int,
+    max_cluster_std: float,
+) -> Dict[int, Tuple[float, float]]:
+    """Decode per-pixel `(n_bits, N)` signed deltas with 1-bit soft-decision correction."""
+    n_bits, n_px = deltas.shape
+    abs_d = np.abs(deltas)
+    # Require at least (n_bits - 1) bits to exceed min_bit_diff
+    weak_counts = np.sum(abs_d < min_bit_diff, axis=0)
+    keep = weak_counts <= 1
+    if not np.any(keep):
+        return {}
+
+    deltas = deltas[:, keep]
+    abs_d = abs_d[:, keep]
+    ys = ys[keep]
+    xs = xs[keep]
+    weights = weights[keep]
+
+    hard_bits = (deltas > 0).astype(np.uint8)
+    weak_idx = np.argmin(abs_d, axis=0)
+    # Compute second-smallest confidence per pixel
+    sorted_conf = np.partition(abs_d, 1, axis=0)
+    min_conf = sorted_conf[0]
+    second_conf = sorted_conf[1]
+
+    decoded_ids = np.full(ys.size, -1, dtype=np.int32)
+    for k in range(ys.size):
+        b_arr = hard_bits[:, k]
+        w_i = int(weak_idx[k])
+        lid = _check_code_valid(b_arr, id_bits, total_leds)
+        if lid is not None:
+            decoded_ids[k] = lid
+            continue
+        # Try flipping the single weakest bit if it is genuinely low-confidence
+        if min_conf[k] < min_bit_diff or min_conf[k] < 0.6 * second_conf[k]:
+            b_try = b_arr.copy()
+            b_try[w_i] ^= 1
+            lid = _check_code_valid(b_try, id_bits, total_leds)
+            if lid is not None:
+                decoded_ids[k] = lid
+
+    ok = decoded_ids >= 0
+    ys = ys[ok]
+    xs = xs[ok]
+    weights = weights[ok]
+    led_ids = decoded_ids[ok]
+
+    detected: Dict[int, Tuple[float, float]] = {}
+    for led_id in np.unique(led_ids):
+        mask = led_ids == led_id
+        if int(np.sum(mask)) < min_pixels:
+            continue
+        lx = xs[mask].astype(np.float64)
+        ly = ys[mask].astype(np.float64)
+        lw = weights[mask].astype(np.float64)
+        w_sum = lw.sum()
+        cx = float(np.dot(lx, lw) / w_sum)
+        cy = float(np.dot(ly, lw) / w_sum)
+
+        if lx.size > 1:
+            std = float(np.sqrt(np.mean((lx - cx) ** 2 + (ly - cy) ** 2)))
+            if std > max_cluster_std:
+                continue
+
+        detected[int(led_id)] = (cx, cy)
+
+    return detected
+
+
 def decode_frames(
     off_frame: np.ndarray,
     on_frame: np.ndarray,
@@ -181,25 +326,11 @@ def decode_frames(
     """Decode per-LED 2D pixel centroids from complementary binary grayscale frames.
 
     Automatically compensates for small handheld camera drift (`max_shift` px)
-    across frames by aligning each bit frame to the `on - off` LED constellation.
-
-    Args:
-        off_frame: 2D array (H, W) with all LEDs off.
-        on_frame: 2D array (H, W) with all LEDs on.
-        bit_hi_frames: Sequence of `num_code_bits` frames where bit == 1 LEDs are lit.
-        bit_lo_frames: Sequence of `num_code_bits` frames where bit == 0 LEDs are lit.
-        total_leds: Total number of LEDs on the strip.
-        min_on_diff: Minimum (on - off) intensity to treat a pixel as lit.
-        min_bit_diff: Minimum |hi - lo| intensity difference per bit for confidence.
-        min_pixels: Minimum decoded pixels required to accept an LED detection.
-        max_cluster_std: Maximum spatial std-dev (pixels) for a single LED's pixels.
-        max_shift: Maximum per-frame translation (pixels) for handheld stabilization.
-
-    Returns:
-        Dict mapping `led_id -> (px, py)` in pixel coordinates (origin top-left).
+    across frames by aligning each bit frame to the `on - off` LED constellation
+    and uses 3-check-bit soft-decision decoding to recover single weak bits.
     """
     id_bits = num_id_bits(total_leds)
-    n_bits = id_bits + 1
+    n_bits = num_code_bits(total_leds)
     if len(bit_hi_frames) != n_bits or len(bit_lo_frames) != n_bits:
         raise ValueError(f"Expected {n_bits} bit frame pairs, got {len(bit_hi_frames)} and {len(bit_lo_frames)}")
 
@@ -212,19 +343,9 @@ def decode_frames(
         return {}
 
     weights = diff[ys, xs]
+    ref_xs, ref_ys, ref_w = _select_peak_anchors(diff, min_on_diff)
 
-    # Pick up to 300 brightest active pixels as anchors for per-frame shift alignment
-    if weights.size > 300:
-        top_idx = np.argpartition(weights, -300)[-300:]
-    else:
-        top_idx = np.arange(weights.size)
-    ref_xs = xs[top_idx]
-    ref_ys = ys[top_idx]
-    ref_w = weights[top_idx]
-
-    valid = np.ones(ys.size, dtype=bool)
-    code_bits = np.zeros((n_bits, ys.size), dtype=np.uint8)
-
+    deltas = np.empty((n_bits, ys.size), dtype=np.float32)
     for b in range(n_bits):
         hi_f = np.asarray(bit_hi_frames[b], dtype=np.float32)
         lo_f = np.asarray(bit_lo_frames[b], dtype=np.float32)
@@ -234,50 +355,19 @@ def decode_frames(
 
         hi_v = _sample_shifted_smooth(hi_f, ys, xs, dx_hi, dy_hi)
         lo_v = _sample_shifted_smooth(lo_f, ys, xs, dx_lo, dy_lo)
-        delta = hi_v - lo_v
-        valid &= np.abs(delta) >= min_bit_diff
-        code_bits[b] = (delta > 0).astype(np.uint8)
+        deltas[b] = hi_v - lo_v
 
-    if not np.any(valid):
-        return {}
-
-    ys = ys[valid]
-    xs = xs[valid]
-    weights = weights[valid]
-    code_bits = code_bits[:, valid]
-
-    # Reassemble LED IDs and check even parity
-    powers = (1 << np.arange(id_bits, dtype=np.int32))[:, None]
-    led_ids = np.sum(code_bits[:id_bits].astype(np.int32) * powers, axis=0)
-    parity_computed = np.sum(code_bits[:id_bits], axis=0) & 1
-    parity_ok = (parity_computed == code_bits[id_bits]) & (led_ids < total_leds)
-
-    ys = ys[parity_ok]
-    xs = xs[parity_ok]
-    weights = weights[parity_ok]
-    led_ids = led_ids[parity_ok]
-
-    detected: Dict[int, Tuple[float, float]] = {}
-    for led_id in np.unique(led_ids):
-        mask = led_ids == led_id
-        if int(np.sum(mask)) < min_pixels:
-            continue
-        lx = xs[mask].astype(np.float64)
-        ly = ys[mask].astype(np.float64)
-        lw = weights[mask].astype(np.float64)
-        w_sum = lw.sum()
-        cx = float(np.dot(lx, lw) / w_sum)
-        cy = float(np.dot(ly, lw) / w_sum)
-
-        # Reject widely scattered reflection artifacts
-        if lx.size > 1:
-            std = float(np.sqrt(np.mean((lx - cx) ** 2 + (ly - cy) ** 2)))
-            if std > max_cluster_std:
-                continue
-
-        detected[int(led_id)] = (cx, cy)
-
-    return detected
+    return _soft_decode_pixels(
+        deltas,
+        ys,
+        xs,
+        weights,
+        id_bits,
+        total_leds,
+        min_bit_diff=min_bit_diff,
+        min_pixels=min_pixels,
+        max_cluster_std=max_cluster_std,
+    )
 
 
 def decode_rgb_frames(
@@ -298,7 +388,7 @@ def decode_rgb_frames(
     Each input frame has shape `(H, W, 3)` in RGB order.
     """
     id_bits = num_id_bits(total_leds)
-    n_bits = id_bits + 1
+    n_bits = num_code_bits(total_leds)
     n_groups = (n_bits + 2) // 3
     if len(rgb_hi_frames) != n_groups or len(rgb_lo_frames) != n_groups:
         raise ValueError(f"Expected {n_groups} RGB frame pairs, got {len(rgb_hi_frames)} and {len(rgb_lo_frames)}")
@@ -316,15 +406,9 @@ def decode_rgb_frames(
         return {}
 
     weights = diff[ys, xs]
-    if weights.size > 300:
-        top_idx = np.argpartition(weights, -300)[-300:]
-    else:
-        top_idx = np.arange(weights.size)
-    ref_xs, ref_ys, ref_w = xs[top_idx], ys[top_idx], weights[top_idx]
+    ref_xs, ref_ys, ref_w = _select_peak_anchors(diff, min_on_diff)
 
-    valid = np.ones(ys.size, dtype=bool)
-    code_bits = np.zeros((n_bits, ys.size), dtype=np.uint8)
-
+    deltas = np.empty((n_bits, ys.size), dtype=np.float32)
     for g in range(n_groups):
         hi_rgb = np.asarray(rgb_hi_frames[g], dtype=np.float32)
         lo_rgb = np.asarray(rgb_lo_frames[g], dtype=np.float32)
@@ -337,48 +421,19 @@ def decode_rgb_frames(
                 break
             hi_v = _sample_shifted_smooth(hi_rgb[..., ch], ys, xs, dx_hi, dy_hi)
             lo_v = _sample_shifted_smooth(lo_rgb[..., ch], ys, xs, dx_lo, dy_lo)
-            delta = hi_v - lo_v
-            valid &= np.abs(delta) >= min_bit_diff
-            code_bits[bit_idx] = (delta > 0).astype(np.uint8)
+            deltas[bit_idx] = hi_v - lo_v
 
-    if not np.any(valid):
-        return {}
-
-    ys = ys[valid]
-    xs = xs[valid]
-    weights = weights[valid]
-    code_bits = code_bits[:, valid]
-
-    powers = (1 << np.arange(id_bits, dtype=np.int32))[:, None]
-    led_ids = np.sum(code_bits[:id_bits].astype(np.int32) * powers, axis=0)
-    parity_computed = np.sum(code_bits[:id_bits], axis=0) & 1
-    parity_ok = (parity_computed == code_bits[id_bits]) & (led_ids < total_leds)
-
-    ys = ys[parity_ok]
-    xs = xs[parity_ok]
-    weights = weights[parity_ok]
-    led_ids = led_ids[parity_ok]
-
-    detected: Dict[int, Tuple[float, float]] = {}
-    for led_id in np.unique(led_ids):
-        mask = led_ids == led_id
-        if int(np.sum(mask)) < min_pixels:
-            continue
-        lx = xs[mask].astype(np.float64)
-        ly = ys[mask].astype(np.float64)
-        lw = weights[mask].astype(np.float64)
-        w_sum = lw.sum()
-        cx = float(np.dot(lx, lw) / w_sum)
-        cy = float(np.dot(ly, lw) / w_sum)
-
-        if lx.size > 1:
-            std = float(np.sqrt(np.mean((lx - cx) ** 2 + (ly - cy) ** 2)))
-            if std > max_cluster_std:
-                continue
-
-        detected[int(led_id)] = (cx, cy)
-
-    return detected
+    return _soft_decode_pixels(
+        deltas,
+        ys,
+        xs,
+        weights,
+        id_bits,
+        total_leds,
+        min_bit_diff=min_bit_diff,
+        min_pixels=min_pixels,
+        max_cluster_std=max_cluster_std,
+    )
 
 
 # ---------------------------------------------------------------------------

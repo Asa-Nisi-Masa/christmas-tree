@@ -1,9 +1,9 @@
 window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved }) {
-    const MAX_CAPTURE_DIM = 640;
+    const MAX_CAPTURE_DIM = 960;
     const MIN_ON_DIFF = 18;
     const MIN_BIT_DIFF = 6;
-    const MAX_CLUSTER_STD = 20;
-    const MAX_SHAKE_SHIFT = 10;
+    const MAX_CLUSTER_STD = 28;
+    const MAX_SHAKE_SHIFT = 14;
 
     const video = document.getElementById("scan-video");
     const overlayCanvas = document.getElementById("scan-overlay");
@@ -283,55 +283,101 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
         const [dx11, dy11] = field[3];
         const dx = (1 - v) * ((1 - u) * dx00 + u * dx10) + v * ((1 - u) * dx01 + u * dx11);
         const dy = (1 - v) * ((1 - u) * dy00 + u * dy10) + v * ((1 - u) * dy01 + u * dy11);
-        return [Math.round(dx), Math.round(dy)];
+        return [dx, dy];
     }
 
-    function sampleSmooth(luma, x, y, capW, capH) {
-        const cx = x < 0 ? 0 : x >= capW ? capW - 1 : x;
-        const cy = y < 0 ? 0 : y >= capH ? capH - 1 : y;
-        const xm = cx > 0 ? cx - 1 : 0;
-        const xp = cx + 1 < capW ? cx + 1 : capW - 1;
-        const ym = cy > 0 ? cy - 1 : 0;
-        const yp = cy + 1 < capH ? cy + 1 : capH - 1;
-        const row = cy * capW;
-        return (
-            4 * luma[row + cx] +
-            luma[ym * capW + cx] +
-            luma[yp * capW + cx] +
-            luma[row + xm] +
-            luma[row + xp]
-        ) * 0.125;
+    function sampleBilinear(luma, fx, fy, capW, capH) {
+        const cx = fx < 0 ? 0 : fx > capW - 1 ? capW - 1 : fx;
+        const cy = fy < 0 ? 0 : fy > capH - 1 ? capH - 1 : fy;
+        const x0 = Math.floor(cx);
+        const y0 = Math.floor(cy);
+        const x1 = x0 + 1 < capW ? x0 + 1 : x0;
+        const y1 = y0 + 1 < capH ? y0 + 1 : y0;
+        const tx = cx - x0;
+        const ty = cy - y0;
+        const row0 = y0 * capW;
+        const row1 = y1 * capW;
+        const v00 = luma[row0 + x0];
+        const v10 = luma[row0 + x1];
+        const v01 = luma[row1 + x0];
+        const v11 = luma[row1 + x1];
+        return (1 - ty) * ((1 - tx) * v00 + tx * v10) + ty * ((1 - tx) * v01 + tx * v11);
     }
 
-    function decodeCapturedFrames(offLuma, onLuma, bitEntries, capW, capH, totalLeds, idBits) {
-        // bitEntries[b] = { hiPlane, loPlane, hiLuma, loLuma }
-        const nBits = idBits + 1;
-
-        // Collect active pixels and pick brightest anchors for handheld shake alignment
-        const anchors = [];
-        for (let y = 0; y < capH; y++) {
-            const rowOff = y * capW;
-            for (let x = 0; x < capW; x++) {
-                const diff = onLuma[rowOff + x] - offLuma[rowOff + x];
-                if (diff >= MIN_ON_DIFF) {
-                    anchors.push([diff, x, y]);
+    function selectPeakAnchors(diffBuf, capW, capH, maxAnchors = 300) {
+        const peaks = [];
+        for (let y = 1; y < capH - 1; y++) {
+            const row = y * capW;
+            const prevRow = row - capW;
+            const nextRow = row + capW;
+            for (let x = 1; x < capW - 1; x++) {
+                const c = diffBuf[row + x];
+                if (c < MIN_ON_DIFF) continue;
+                if (
+                    c >= diffBuf[prevRow + x - 1] &&
+                    c >= diffBuf[prevRow + x] &&
+                    c >= diffBuf[prevRow + x + 1] &&
+                    c >= diffBuf[row + x - 1] &&
+                    c >= diffBuf[row + x + 1] &&
+                    c >= diffBuf[nextRow + x - 1] &&
+                    c >= diffBuf[nextRow + x] &&
+                    c >= diffBuf[nextRow + x + 1]
+                ) {
+                    peaks.push([c, x, y]);
                 }
             }
         }
-
-        if (anchors.length === 0) return [];
-
-        // Top 300 brightest pixels as alignment constellation
-        anchors.sort((a, b) => b[0] - a[0]);
-        const nRef = Math.min(300, anchors.length);
+        peaks.sort((a, b) => b[0] - a[0]);
+        const nRef = Math.min(maxAnchors, peaks.length);
         const refXs = new Int32Array(nRef);
         const refYs = new Int32Array(nRef);
         const refWs = new Float32Array(nRef);
         for (let i = 0; i < nRef; i++) {
-            refWs[i] = anchors[i][0];
-            refXs[i] = anchors[i][1];
-            refYs[i] = anchors[i][2];
+            refWs[i] = peaks[i][0];
+            refXs[i] = peaks[i][1];
+            refYs[i] = peaks[i][2];
         }
+        return { refXs, refYs, refWs };
+    }
+
+    function checkCodeValid(bits, idBits, totalLeds) {
+        let ledId = 0;
+        for (let b = 0; b < idBits; b++) {
+            if (bits[b]) ledId |= 1 << b;
+        }
+        if (ledId >= totalLeds) return -1;
+        if ((popcount(ledId) & 1) !== bits[idBits]) return -1;
+        if ((popcount(ledId & 0x55555555) & 1) !== bits[idBits + 1]) return -1;
+        if ((popcount(ledId & 0xaaaaaaaa) & 1) !== bits[idBits + 2]) return -1;
+        return ledId;
+    }
+
+    function decodeCapturedFrames(offLuma, onLuma, bitEntries, capW, capH, totalLeds, idBits, codeBits) {
+        // bitEntries[b] = { hiPlane, loPlane, hiLuma, loLuma }
+        const nBits = codeBits;
+        const nPx = capW * capH;
+        const diffBuf = new Int16Array(nPx);
+        const activeXs = [];
+        const activeYs = [];
+        const activeDiffs = [];
+
+        for (let y = 0; y < capH; y++) {
+            const rowOff = y * capW;
+            for (let x = 0; x < capW; x++) {
+                const d = onLuma[rowOff + x] - offLuma[rowOff + x];
+                diffBuf[rowOff + x] = d;
+                if (d >= MIN_ON_DIFF) {
+                    activeXs.push(x);
+                    activeYs.push(y);
+                    activeDiffs.push(d);
+                }
+            }
+        }
+
+        if (activeXs.length === 0) return [];
+
+        // Select distinct local-maximum LED peaks spread across the whole tree for alignment
+        const { refXs, refYs, refWs } = selectPeakAnchors(diffBuf, capW, capH, 300);
 
         // Align every unique captured frame once with 2x2 local shift field (cache by luma buffer)
         const shiftCache = new Map();
@@ -358,38 +404,48 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
         const sumY2 = new Float64Array(totalLeds);
         const sumW = new Float64Array(totalLeds);
         const counts = new Int32Array(totalLeds);
+        const bitsBuf = new Uint8Array(nBits);
 
-        for (let i = 0; i < anchors.length; i++) {
-            const diff = anchors[i][0];
-            const x = anchors[i][1];
-            const y = anchors[i][2];
+        for (let i = 0; i < activeXs.length; i++) {
+            const x = activeXs[i];
+            const y = activeYs[i];
+            const diff = activeDiffs[i];
 
-            let ledId = 0;
-            let parityBit = 0;
-            let valid = true;
+            let weakCount = 0;
+            let minConf = 1e9;
+            let secondConf = 1e9;
+            let weakIdx = 0;
 
             for (let b = 0; b < nBits; b++) {
                 const [dxHi, dyHi] = evalShiftField(hiFields[b], x, y, capW, capH);
                 const [dxLo, dyLo] = evalShiftField(loFields[b], x, y, capW, capH);
-                const hiVal = sampleSmooth(bitEntries[b].hiPlane, x + dxHi, y + dyHi, capW, capH);
-                const loVal = sampleSmooth(bitEntries[b].loPlane, x + dxLo, y + dyLo, capW, capH);
+                const hiVal = sampleBilinear(bitEntries[b].hiPlane, x + dxHi, y + dyHi, capW, capH);
+                const loVal = sampleBilinear(bitEntries[b].loPlane, x + dxLo, y + dyLo, capW, capH);
                 const delta = hiVal - loVal;
-                if (delta >= MIN_BIT_DIFF) {
-                    if (b < idBits) {
-                        ledId |= 1 << b;
-                    } else {
-                        parityBit = 1;
-                    }
-                } else if (delta <= -MIN_BIT_DIFF) {
-                    // bit is 0
-                } else {
-                    valid = false;
-                    break;
+                const conf = Math.abs(delta);
+                bitsBuf[b] = delta > 0 ? 1 : 0;
+
+                if (conf < MIN_BIT_DIFF) {
+                    weakCount++;
+                    if (weakCount > 1) break;
+                }
+                if (conf < minConf) {
+                    secondConf = minConf;
+                    minConf = conf;
+                    weakIdx = b;
+                } else if (conf < secondConf) {
+                    secondConf = conf;
                 }
             }
 
-            if (!valid || ledId >= totalLeds) continue;
-            if ((popcount(ledId) & 1) !== parityBit) continue;
+            if (weakCount > 1) continue;
+
+            let ledId = checkCodeValid(bitsBuf, idBits, totalLeds);
+            if (ledId < 0 && (weakCount === 1 || minConf < 0.6 * secondConf)) {
+                bitsBuf[weakIdx] ^= 1;
+                ledId = checkCodeValid(bitsBuf, idBits, totalLeds);
+            }
+            if (ledId < 0) continue;
 
             sumX[ledId] += x * diff;
             sumY[ledId] += y * diff;
@@ -574,7 +630,8 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
                 capW,
                 capH,
                 cfg.total_leds,
-                cfg.id_bits
+                cfg.id_bits,
+                cfg.code_bits
             );
 
             drawDetectionOverlay(onImgData, points, capW, capH);

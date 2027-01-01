@@ -57,7 +57,7 @@ def test_scan_config_and_pattern(server_module):
     cfg = res.get_json()
     assert cfg["total_leds"] == 500
     assert cfg["id_bits"] == 9
-    assert cfg["code_bits"] == 10
+    assert cfg["code_bits"] == 12
     assert cfg["mode"] == "rgb"
     assert len(cfg["sequence"]) == 10
 
