@@ -199,17 +199,32 @@
                     <div class="scan-settings-body">
                         <div class="control-row">
                             <div class="control-label-row">
-                                <label for="scan-brightness-slider" class="section-label">LED Brightness</label>
-                                <span id="scan-brightness-value" class="control-value">120</span>
+                                <span class="section-label">Flash Mode</span>
                             </div>
-                            <input id="scan-brightness-slider" class="slider" type="range" min="40" max="255" step="5" value="120">
+                            <div class="draw-actions">
+                                <label class="toggle-chip">
+                                    <input type="radio" name="scan-mode" value="mono" checked>
+                                    <span>White (Max LEDs)</span>
+                                </label>
+                                <label class="toggle-chip">
+                                    <input type="radio" name="scan-mode" value="rgb">
+                                    <span>RGB (Fastest)</span>
+                                </label>
+                            </div>
+                        </div>
+                        <div class="control-row">
+                            <div class="control-label-row">
+                                <label for="scan-brightness-slider" class="section-label">LED Brightness</label>
+                                <span id="scan-brightness-value" class="control-value">130</span>
+                            </div>
+                            <input id="scan-brightness-slider" class="slider" type="range" min="40" max="255" step="5" value="130">
                         </div>
                         <div class="control-row">
                             <div class="control-label-row">
                                 <label for="scan-settle-slider" class="section-label">Frame Settle Delay</label>
-                                <span id="scan-settle-value" class="control-value">160ms</span>
+                                <span id="scan-settle-value" class="control-value">130ms</span>
                             </div>
-                            <input id="scan-settle-slider" class="slider" type="range" min="80" max="350" step="10" value="160">
+                            <input id="scan-settle-slider" class="slider" type="range" min="80" max="350" step="10" value="130">
                         </div>
                     </div>
                 </details>

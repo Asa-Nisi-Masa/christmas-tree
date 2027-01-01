@@ -118,17 +118,19 @@ def _make_synthetic_cone_tree(n_leds: int = 500, seed: int = 123) -> Dict[int, n
 
 def test_encoding_bit_counts_and_uniqueness():
     assert num_id_bits(500) == 9
-    assert num_code_bits(500) == 12
-    seq_rgb = get_scan_sequence(500, rgb=True)
-    # 9 ID bits + 3 check bits = 12 bits -> still 4 RGB pairs + OFF/ON = 10 frames!
-    assert len(seq_rgb) == 10
-    assert seq_rgb[0] == {"kind": "off"}
-    assert seq_rgb[1] == {"kind": "on"}
-    assert seq_rgb[2] == {"kind": "rgb_bit", "group": 0, "bits": [0, 1, 2], "value": 1}
-    assert seq_rgb[-2] == {"kind": "rgb_bit", "group": 3, "bits": [9, 10, 11], "value": 1}
+    assert num_code_bits(500) == 10
 
-    seq_mono = get_scan_sequence(500, rgb=False)
-    assert len(seq_mono) == 26
+    # Default sequence is monochrome white, ON-first and OFF-last
+    seq_mono = get_scan_sequence(500)
+    assert len(seq_mono) == 22
+    assert seq_mono[0] == {"kind": "on"}
+    assert seq_mono[-1] == {"kind": "off"}
+
+    seq_rgb = get_scan_sequence(500, rgb=True)
+    assert len(seq_rgb) == 10
+    assert seq_rgb[0] == {"kind": "on"}
+    assert seq_rgb[1] == {"kind": "rgb_bit", "group": 0, "bits": [0, 1, 2], "value": 1}
+    assert seq_rgb[-1] == {"kind": "off"}
 
     id_bits = num_id_bits(500)
     n_bits = num_code_bits(500)
@@ -136,10 +138,7 @@ def test_encoding_bit_counts_and_uniqueness():
     for i in range(500):
         code = tuple(led_bit(i, b, id_bits) for b in range(n_bits))
         codes.add(code)
-        # Verify all 3 parity check bits (all, even-indexed, odd-indexed)
         assert sum(code[:id_bits]) % 2 == code[id_bits]
-        assert sum(code[b] for b in range(0, id_bits, 2)) % 2 == code[id_bits + 1]
-        assert sum(code[b] for b in range(1, id_bits, 2)) % 2 == code[id_bits + 2]
     assert len(codes) == 500
 
     # Complementary masks are exact opposites and roughly balanced
@@ -187,23 +186,35 @@ def test_decode_frames_recovers_centroids_and_rejects_corrupted_parity():
         bit_hi.append(render_mask(hi_ids))
         bit_lo.append(render_mask(lo_ids))
 
-    # Corrupt bit 0 for LED 5 at full strength -> should be rejected
+    # Corrupt bit 0 for LED 5 at full strength -> parity should reject it
     cx5, cy5 = true_pos[5]
     patch5 = ((xx - cx5) ** 2 + (yy - cy5) ** 2) < 25.0
     bit_hi[0][patch5], bit_lo[0][patch5] = bit_lo[0][patch5].copy(), bit_hi[0][patch5].copy()
 
-    # Erase bit 2 for LED 12 (equal hi/lo -> delta ~ 0) -> soft-decision should recover it!
-    cx12, cy12 = true_pos[12]
-    patch12 = ((xx - cx12) ** 2 + (yy - cy12) ** 2) < 25.0
-    mid12 = 0.5 * (bit_hi[2][patch12] + bit_lo[2][patch12])
-    bit_hi[2][patch12] = mid12
-    bit_lo[2][patch12] = mid12
-
     detected = decode_frames(off_frame, on_frame, bit_hi, bit_lo, total_leds)
 
-    assert 5 not in detected  # parity caught full-strength single-bit corruption
-    assert 12 in detected  # soft-decision recovered the erased/weak bit
+    assert 5 not in detected  # parity caught single-bit corruption
     assert len(detected) == 39
+
+    # Inject a stray 1-pixel reflection far away (150, 110) matching LED 0's exact code:
+    # dominant-cluster extraction should preserve LED 0 at its real core instead of rejecting it!
+    off_s = off_frame.copy()
+    on_s = on_frame.copy()
+    on_s[110, 150] = off_s[110, 150] + 40.0
+    hi_s = [f.copy() for f in bit_hi]
+    lo_s = [f.copy() for f in bit_lo]
+    for b in range(n_bits):
+        if led_bit(0, b, id_bits) == 1:
+            hi_s[b][110, 150] = 90.0
+            lo_s[b][110, 150] = 20.0
+        else:
+            hi_s[b][110, 150] = 20.0
+            lo_s[b][110, 150] = 90.0
+
+    detected_with_stray = decode_frames(off_s, on_s, hi_s, lo_s, total_leds)
+    assert 0 in detected_with_stray
+    assert abs(detected_with_stray[0][0] - true_pos[0][0]) < 0.35
+    assert abs(detected_with_stray[0][1] - true_pos[0][1]) < 0.35
     for lid, (tx, ty) in true_pos.items():
         if lid == 5:
             continue
@@ -212,43 +223,66 @@ def test_decode_frames_recovers_centroids_and_rejects_corrupted_parity():
         assert abs(dy - ty) < 0.35
 
 
-def test_decode_frames_handles_handheld_camera_shake():
+def test_decode_frames_handles_large_affine_drift_rotation_and_diffuse_glow():
+    """Simulate 42px cumulative handheld drift + 3.5 deg wrist roll + 3% zoom + broad diffuse wash."""
     total_leds = 64
-    H, W = 120, 160
+    H, W = 240, 320
     rng = np.random.default_rng(19)
     n_bits = num_code_bits(total_leds)
     id_bits = num_id_bits(total_leds)
 
+    # Irregular non-grid constellation of 45 LEDs (including dim ones behind needles)
     true_pos = {}
-    for idx in range(36):
-        row, col = divmod(idx, 6)
-        true_pos[idx] = (24.0 + col * 20.0, 20.0 + row * 16.0)
+    true_amp = {}
+    for idx in range(45):
+        row, col = divmod(idx, 9)
+        cx = 55.0 + col * 26.0 + rng.uniform(-5.0, 5.0)
+        cy = 50.0 + row * 32.0 + rng.uniform(-5.0, 5.0)
+        true_pos[idx] = (cx, cy)
+        true_amp[idx] = 35.0 if idx % 7 == 0 else 150.0  # 1/7th are dim partially-occluded LEDs
 
     yy, xx = np.mgrid[0:H, 0:W]
-    off_frame = np.full((H, W), 25.0) + rng.normal(0.0, 1.0, size=(H, W))
+    # Ambient gradient + broad washed-out diffuse tree reflection
+    ambient = 25.0 + 12.0 * (xx / W)
+    diffuse_wash = 42.0 * np.exp(-((xx - 160.0) ** 2 + (yy - 120.0) ** 2) / (2.0 * 65.0**2))
+    off_frame = np.clip(ambient + rng.normal(0.0, 0.8, size=(H, W)), 0, 255)
 
-    def render_shifted(lit_ids, shift_x, shift_y):
-        img = np.full((H, W), 25.0) + rng.normal(0.0, 1.0, size=(H, W))
+    mid_x, mid_y = W * 0.5, H * 0.5
+
+    def render_warped(lit_ids, dx, dy, angle_deg, scale):
+        rad = np.deg2rad(angle_deg)
+        c, s = np.cos(rad) * scale, np.sin(rad) * scale
+        img = ambient + 0.5 * diffuse_wash + rng.normal(0.0, 0.8, size=(H, W))
         for lid in lit_ids:
-            cx, cy = true_pos[lid]
-            img += 170.0 * np.exp(-((xx - (cx + shift_x)) ** 2 + (yy - (cy + shift_y)) ** 2) / (2.0 * 1.4**2))
+            x0, y0 = true_pos[lid]
+            wx = c * (x0 - mid_x) - s * (y0 - mid_y) + mid_x + dx
+            wy = s * (x0 - mid_x) + c * (y0 - mid_y) + mid_y + dy
+            img += true_amp[lid] * np.exp(-((xx - wx) ** 2 + (yy - wy) ** 2) / (2.0 * 1.4**2))
         return np.clip(img, 0, 255)
 
-    on_frame = render_shifted(true_pos.keys(), 0.0, 0.0)
+    on_frame = np.clip(render_warped(true_pos.keys(), 0.0, 0.0, 0.0, 1.0) + 0.5 * diffuse_wash, 0, 255)
+
     bit_hi, bit_lo = [], []
+    total_steps = 2 * n_bits
+    step = 0
     for b in range(n_bits):
         hi_ids = [lid for lid in true_pos if led_bit(lid, b, id_bits) == 1]
         lo_ids = [lid for lid in true_pos if led_bit(lid, b, id_bits) == 0]
-        # Random handheld shake up to +/- 6 pixels per frame
-        bit_hi.append(render_shifted(hi_ids, rng.uniform(-6, 6), rng.uniform(-6, 6)))
-        bit_lo.append(render_shifted(lo_ids, rng.uniform(-6, 6), rng.uniform(-6, 6)))
+
+        step += 1
+        t1 = step / total_steps
+        bit_hi.append(render_warped(hi_ids, 42.0 * t1, -24.0 * t1, 3.5 * t1, 1.0 + 0.03 * t1))
+
+        step += 1
+        t2 = step / total_steps
+        bit_lo.append(render_warped(lo_ids, 42.0 * t2, -24.0 * t2, 3.5 * t2, 1.0 + 0.03 * t2))
 
     detected = decode_frames(off_frame, on_frame, bit_hi, bit_lo, total_leds)
-    assert len(detected) == 36
+    assert len(detected) == 45
     for lid, (tx, ty) in true_pos.items():
         dx, dy = detected[lid]
-        assert abs(dx - tx) < 0.5
-        assert abs(dy - ty) < 0.5
+        assert abs(dx - tx) < 0.6
+        assert abs(dy - ty) < 0.6
 
 
 def test_decode_rgb_frames_with_shake_and_channel_crosstalk():
@@ -407,6 +441,29 @@ def test_reconstruct_single_view_2d_fallback():
     est_y = np.array([res.coords[i][1] for i in common])
     gt_y = np.array([gt_points[i][1] for i in common])
     assert float(np.corrcoef(est_y, gt_y)[0, 1]) > 0.98
+
+
+def test_reconstruct_skips_unusable_view_without_aborting_remaining_views():
+    gt_points = _make_synthetic_cone_tree(n_leds=120, seed=31)
+    rng = np.random.default_rng(12)
+
+    views = []
+    for angle_deg in (0.0, 80.0):
+        rad = np.deg2rad(angle_deg)
+        views.append(_simulate_view(gt_points, np.array([3.0 * np.sin(rad), 0.0, 3.0 * np.cos(rad)]), np.zeros(3), rng=rng))
+
+    # Insert a corrupted view with scrambled 2D coordinates (high shared count, PnP fails)
+    bad_pts = {lid: (float(rng.uniform(20, 620)), float(rng.uniform(20, 460))) for lid in range(90)}
+    views.append(CameraView(width=640, height=480, points=bad_pts, focal_length=768.0))
+
+    # Follow with another valid view
+    rad3 = np.deg2rad(175.0)
+    views.append(_simulate_view(gt_points, np.array([3.0 * np.sin(rad3), 0.0, 3.0 * np.cos(rad3)]), np.zeros(3), rng=rng))
+
+    res = reconstruct_3d(views)
+    assert res.num_views_total == 4
+    assert res.num_views_used == 3
+    assert len(res.coords) >= 100
 
 
 def test_reconstruct_invalid_inputs():

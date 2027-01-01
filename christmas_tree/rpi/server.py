@@ -3,7 +3,7 @@ import os
 import shutil
 import time
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import board
 import neopixel
@@ -171,7 +171,7 @@ def fill():
 
 @app.route("/scan/config")
 def scan_config():
-    use_rgb = request.args.get("mode", "rgb") != "mono"
+    use_rgb = request.args.get("mode", "mono") == "rgb"
     return jsonify(
         {
             "total_leds": TOTAL_LEDS,
@@ -181,6 +181,18 @@ def scan_config():
             "sequence": get_scan_sequence(TOTAL_LEDS, rgb=use_rgb),
         }
     )
+
+
+_MONO_MASK_CACHE: Dict[Tuple[int, int], List[bool]] = {}
+
+
+def _set_all_pixels(colors: List[Tuple[int, int, int]]) -> None:
+    try:
+        pixels[:] = colors
+    except TypeError:
+        for i, c in enumerate(colors):
+            pixels[i] = c
+    pixels.show()
 
 
 @app.route("/scan/pattern", methods=["POST"])
@@ -219,10 +231,12 @@ def scan_pattern():
         if not isinstance(value, int) or isinstance(value, bool) or value not in (0, 1):
             return jsonify({"error": "value must be 0 or 1"}), 400
 
-        mask = get_pattern_mask(TOTAL_LEDS, bit, value)
-        for i, is_lit in enumerate(mask):
-            pixels[i] = color_on if is_lit else color_off
-        pixels.show()
+        key = (bit, value)
+        mask = _MONO_MASK_CACHE.get(key)
+        if mask is None:
+            mask = get_pattern_mask(TOTAL_LEDS, bit, value)
+            _MONO_MASK_CACHE[key] = mask
+        _set_all_pixels([color_on if is_lit else color_off for is_lit in mask])
         return "", 204
 
     if kind == "rgb_bit":
@@ -238,10 +252,7 @@ def scan_pattern():
         if not isinstance(value, int) or isinstance(value, bool) or value not in (0, 1):
             return jsonify({"error": "value must be 0 or 1"}), 400
 
-        colors = get_rgb_pattern_colors(TOTAL_LEDS, bits, value, brightness)
-        for i, color in enumerate(colors):
-            pixels[i] = color
-        pixels.show()
+        _set_all_pixels(get_rgb_pattern_colors(TOTAL_LEDS, bits, value, brightness))
         return "", 204
 
     return jsonify({"error": "kind must be 'off', 'on', 'bit', or 'rgb_bit'"}), 400

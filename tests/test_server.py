@@ -57,9 +57,17 @@ def test_scan_config_and_pattern(server_module):
     cfg = res.get_json()
     assert cfg["total_leds"] == 500
     assert cfg["id_bits"] == 9
-    assert cfg["code_bits"] == 12
-    assert cfg["mode"] == "rgb"
-    assert len(cfg["sequence"]) == 10
+    assert cfg["code_bits"] == 10
+    assert cfg["mode"] == "mono"
+    assert len(cfg["sequence"]) == 22
+    assert cfg["sequence"][0] == {"kind": "on"}
+    assert cfg["sequence"][-1] == {"kind": "off"}
+
+    res_rgb = client.get("/scan/config?mode=rgb")
+    assert res_rgb.status_code == 200
+    cfg_rgb = res_rgb.get_json()
+    assert cfg_rgb["mode"] == "rgb"
+    assert len(cfg_rgb["sequence"]) == 10
 
     # Pattern: on
     res = client.post("/scan/pattern", json={"kind": "on", "brightness": 100})

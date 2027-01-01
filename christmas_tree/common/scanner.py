@@ -23,7 +23,7 @@ import numpy as np
 # ---------------------------------------------------------------------------
 
 
-NUM_CHECK_BITS = 3
+NUM_CHECK_BITS = 1
 
 
 def num_id_bits(total_leds: int) -> int:
@@ -34,30 +34,19 @@ def num_id_bits(total_leds: int) -> int:
 
 
 def num_code_bits(total_leds: int) -> int:
-    """Total code bits: ID bits + 3 parity check bits (all, even-index, odd-index).
-
-    For 500 LEDs, 9 ID bits + 3 check bits = 12 bits, which packs cleanly into
-    4 RGB frames (10 frames total including OFF/ON) with zero extra flashes.
-    """
+    """Total code bits: ID bits + 1 even-parity check bit."""
     return num_id_bits(total_leds) + NUM_CHECK_BITS
 
 
 def led_bit(led_id: int, bit_index: int, id_bits: int) -> int:
     """Return bit `bit_index` (0 or 1) for `led_id`.
 
-    - `0 .. id_bits - 1`: binary bits of `led_id`
-    - `id_bits + 0`: even parity of all ID bits
-    - `id_bits + 1`: even parity of even-indexed ID bits (0, 2, 4, ...)
-    - `id_bits + 2`: even parity of odd-indexed ID bits (1, 3, 5, ...)
+    Indices `0 .. id_bits - 1` are binary ID bits; index `id_bits` is even parity.
     """
     if bit_index < id_bits:
         return (led_id >> bit_index) & 1
     if bit_index == id_bits:
         return led_id.bit_count() & 1
-    if bit_index == id_bits + 1:
-        return (led_id & 0x55555555).bit_count() & 1
-    if bit_index == id_bits + 2:
-        return (led_id & 0xAAAAAAAA).bit_count() & 1
     raise ValueError(f"bit_index {bit_index} out of range for id_bits={id_bits}")
 
 
@@ -69,17 +58,20 @@ def get_pattern_mask(total_leds: int, bit_index: int, value: int) -> List[bool]:
     return [led_bit(i, bit_index, id_bits) == value for i in range(total_leds)]
 
 
-def get_scan_sequence(total_leds: int, *, rgb: bool = True) -> List[Dict]:
+def get_scan_sequence(total_leds: int, *, rgb: bool = False) -> List[Dict]:
     """Return the ordered list of flash patterns for a single camera view.
 
-    When `rgb=True` (default), packs 3 bits per frame into the R, G, B channels
-    (10 frames total for 500 LEDs instead of 22, ~2.2x faster for handheld scans).
+    Ordering is `on` -> complementary bit pairs -> `off`:
+    - Starting with `on` (after a brief warm-up on the client) lets smartphone
+      auto-exposure step down onto the lit tree before frame 0 is grabbed,
+      reducing bloom/washout and absorbing thumb-tap shake.
+    - Placing `off` last avoids dark-room ISO boost right before bit 0.
+    - `rgb=False` (default) uses monochrome white flashes for maximum SNR and
+      zero color crosstalk through green pine needles (22 frames for 500 LEDs).
+    - `rgb=True` packs up to 3 bits per frame into R, G, B (10 frames for 500 LEDs).
     """
     n_bits = num_code_bits(total_leds)
-    seq: List[Dict] = [
-        {"kind": "off"},
-        {"kind": "on"},
-    ]
+    seq: List[Dict] = [{"kind": "on"}]
     if rgb:
         for group_idx, start in enumerate(range(0, n_bits, 3)):
             bits = list(range(start, min(start + 3, n_bits)))
@@ -89,6 +81,7 @@ def get_scan_sequence(total_leds: int, *, rgb: bool = True) -> List[Dict]:
         for bit in range(n_bits):
             seq.append({"kind": "bit", "bit": bit, "value": 1})
             seq.append({"kind": "bit", "bit": bit, "value": 0})
+    seq.append({"kind": "off"})
     return seq
 
 
@@ -117,23 +110,113 @@ def get_rgb_pattern_colors(
     ]
 
 
-def _estimate_frame_shift(
-    frame: np.ndarray,
+def _box_blur_2d(img: np.ndarray, radius: int = 10) -> np.ndarray:
+    """Fast 2D box blur via summed-area table (integral image) in pure NumPy."""
+    H, W = img.shape
+    r = max(1, int(radius))
+    pad = np.pad(img.astype(np.float64), ((1, 0), (1, 0)), mode="constant")
+    sat = np.cumsum(np.cumsum(pad, axis=0), axis=1)
+
+    y0 = np.maximum(0, np.arange(H) - r)[:, None]
+    y1 = np.minimum(H, np.arange(H) + r + 1)[:, None]
+    x0 = np.maximum(0, np.arange(W) - r)[None, :]
+    x1 = np.minimum(W, np.arange(W) + r + 1)[None, :]
+
+    sums = sat[y1, x1] - sat[y0, x1] - sat[y1, x0] + sat[y0, x0]
+    counts = (y1 - y0) * (x1 - x0)
+    return (sums / counts).astype(np.float32)
+
+
+def _highpass_frame(img: np.ndarray, radius: int = 10, bg_weight: float = 0.85) -> np.ndarray:
+    """Suppress broad diffuse glow / ambient lighting while preserving sharp LED cores."""
+    f = np.asarray(img, dtype=np.float32)
+    return np.maximum(0.0, f - bg_weight * _box_blur_2d(f, radius=radius))
+
+
+def _select_peak_anchors(
+    hp_diff: np.ndarray,
+    min_prominence: float,
+    max_anchors: int = 280,
+    nms_radius: int = 6,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Select well-separated local-maximum LED peaks across the frame via NMS."""
+    H, W = hp_diff.shape
+    if H < 3 or W < 3:
+        ys, xs = np.nonzero(hp_diff >= min_prominence)
+        return xs, ys, hp_diff[ys, xs]
+
+    center = hp_diff[1:-1, 1:-1]
+    is_peak = (
+        (center >= min_prominence)
+        & (center >= hp_diff[:-2, :-2])
+        & (center >= hp_diff[:-2, 1:-1])
+        & (center >= hp_diff[:-2, 2:])
+        & (center >= hp_diff[1:-1, :-2])
+        & (center >= hp_diff[1:-1, 2:])
+        & (center >= hp_diff[2:, :-2])
+        & (center >= hp_diff[2:, 1:-1])
+        & (center >= hp_diff[2:, 2:])
+    )
+    py, px = np.nonzero(is_peak)
+    if py.size == 0:
+        return np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32), np.empty(0, dtype=np.float32)
+
+    py = py + 1
+    px = px + 1
+    pw = hp_diff[py, px]
+    order = np.argsort(-pw)
+
+    rad_sq = nms_radius * nms_radius
+    kept_x: List[int] = []
+    kept_y: List[int] = []
+    kept_w: List[float] = []
+    for idx in order:
+        x_c = int(px[idx])
+        y_c = int(py[idx])
+        if any((x_c - kx) ** 2 + (y_c - ky) ** 2 < rad_sq for kx, ky in zip(kept_x, kept_y)):
+            continue
+        kept_x.append(x_c)
+        kept_y.append(y_c)
+        kept_w.append(float(pw[idx]))
+        if len(kept_x) >= max_anchors:
+            break
+
+    return (
+        np.array(kept_x, dtype=np.int32),
+        np.array(kept_y, dtype=np.int32),
+        np.array(kept_w, dtype=np.float32),
+    )
+
+
+def _estimate_affine_transform(
+    hp_frame: np.ndarray,
     ref_xs: np.ndarray,
     ref_ys: np.ndarray,
     ref_weights: np.ndarray,
-    max_shift: int = 10,
-) -> Tuple[int, int]:
-    """Estimate integer (dx, dy) translation of `frame` relative to reference LED pixels.
+    *,
+    seed_dx: float = 0.0,
+    seed_dy: float = 0.0,
+    search_radius: int = 28,
+    max_shift: int = 85,
+) -> Tuple[np.ndarray, Tuple[float, float]]:
+    """Estimate a 2x3 affine transform mapping reference `(x, y)` into `hp_frame`.
 
-    Uses a fast coarse-to-fine search maximizing weighted intensity at shifted
-    reference coordinates, compensating for handheld camera drift during a scan.
+    1. Coarse-to-fine translation search around `(seed_dx, seed_dy)` clamped to `max_shift`.
+    2. Local peak matching within +/-5px (then +/-3px) for lit reference anchors.
+    3. 3 iterations of Huber-weighted IRLS 2D affine least-squares (handles drift,
+       wrist roll, pitch/yaw foreshortening, and breathing zoom to sub-pixel precision).
     """
+    H, W = hp_frame.shape
     if ref_xs.size == 0 or max_shift <= 0:
-        return (0, 0)
+        return np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64), (0.0, 0.0)
 
-    H, W = frame.shape
-    best_dx, best_dy = 0, 0
+    sqrt_w = np.sqrt(np.maximum(ref_weights, 1.0))
+    s_dx = int(np.clip(round(seed_dx), -max_shift, max_shift))
+    s_dy = int(np.clip(round(seed_dy), -max_shift, max_shift))
+
+    # Lightly smooth (3x3) for coarse integer shift search so step-2 sampling never misses sharp sub-pixel peaks
+    hp_coarse = _box_blur_2d(hp_frame, radius=1)
+    best_dx, best_dy = s_dx, s_dy
     best_score = -1.0
 
     def _eval_shift(dx: int, dy: int) -> float:
@@ -142,17 +225,22 @@ def _estimate_frame_shift(
         valid = (sx >= 0) & (sx < W) & (sy >= 0) & (sy < H)
         if not np.any(valid):
             return -1.0
-        return float(np.dot(frame[sy[valid], sx[valid]], ref_weights[valid]))
+        raw_score = float(np.dot(hp_coarse[sy[valid], sx[valid]], sqrt_w[valid]))
+        dist_sq = float((dx - seed_dx) ** 2 + (dy - seed_dy) ** 2)
+        return raw_score / (1.0 + 0.0003 * dist_sq)
 
-    # Coarse search (step 2)
-    for dy in range(-max_shift, max_shift + 1, 2):
-        for dx in range(-max_shift, max_shift + 1, 2):
+    y_lo = max(-max_shift, s_dy - search_radius)
+    y_hi = min(max_shift, s_dy + search_radius)
+    x_lo = max(-max_shift, s_dx - search_radius)
+    x_hi = min(max_shift, s_dx + search_radius)
+
+    for dy in range(y_lo, y_hi + 1, 2):
+        for dx in range(x_lo, x_hi + 1, 2):
             score = _eval_shift(dx, dy)
             if score > best_score:
                 best_score = score
                 best_dx, best_dy = dx, dy
 
-    # Fine search around best coarse shift
     cx, cy = best_dx, best_dy
     for dy in range(max(-max_shift, cy - 2), min(max_shift, cy + 2) + 1):
         for dx in range(max(-max_shift, cx - 2), min(max_shift, cx + 2) + 1):
@@ -161,78 +249,97 @@ def _estimate_frame_shift(
                 best_score = score
                 best_dx, best_dy = dx, dy
 
-    return (best_dx, best_dy)
+    affine = np.array([[1.0, 0.0, float(best_dx)], [0.0, 1.0, float(best_dy)]], dtype=np.float64)
+
+    # Sub-pixel IRLS affine refinement against lit anchor peaks (pass 1 radius 7 captures corner rotation)
+    for local_r in (7, 3):
+        src_pts = []
+        dst_pts = []
+        for rx, ry, rw in zip(ref_xs, ref_ys, ref_weights):
+            px = int(round(affine[0, 0] * rx + affine[0, 1] * ry + affine[0, 2]))
+            py = int(round(affine[1, 0] * rx + affine[1, 1] * ry + affine[1, 2]))
+            x0, x1 = max(1, px - local_r), min(W - 2, px + local_r)
+            y0, y1 = max(1, py - local_r), min(H - 2, py + local_r)
+            if x0 > x1 or y0 > y1:
+                continue
+            patch = hp_frame[y0 : y1 + 1, x0 : x1 + 1]
+            rel_idx = int(np.argmax(patch))
+            ry_p, rx_p = divmod(rel_idx, patch.shape[1])
+            peak_val = float(patch[ry_p, rx_p])
+            if peak_val < max(5.0, 0.25 * float(rw)):
+                continue
+            mx, my = x0 + rx_p, y0 + ry_p
+            sub = hp_frame[my - 1 : my + 2, mx - 1 : mx + 2]
+            w_sum = float(sub.sum())
+            if w_sum <= 1e-6:
+                continue
+            yy_s, xx_s = np.mgrid[my - 1 : my + 2, mx - 1 : mx + 2]
+            sx_sub = float((xx_s * sub).sum() / w_sum)
+            sy_sub = float((yy_s * sub).sum() / w_sum)
+            src_pts.append((float(rx), float(ry), 1.0))
+            dst_pts.append((sx_sub, sy_sub))
+
+        if len(src_pts) < 12:
+            break
+
+        A_src = np.asarray(src_pts, dtype=np.float64)
+        B_dst = np.asarray(dst_pts, dtype=np.float64)
+        w_irls = np.ones(len(A_src), dtype=np.float64)
+        cand = affine.copy()
+        valid_fit = True
+        for _ in range(3):
+            Aw = A_src * w_irls[:, None]
+            ATA = Aw.T @ A_src
+            if abs(float(np.linalg.det(ATA))) < 1e-6:
+                valid_fit = False
+                break
+            sol = np.linalg.solve(ATA, Aw.T @ B_dst)
+            cand = sol.T
+            pred = A_src @ sol
+            errs = np.hypot(pred[:, 0] - B_dst[:, 0], pred[:, 1] - B_dst[:, 1])
+            w_irls = np.where(errs <= 1.5, 1.0, 1.5 / np.maximum(errs, 1e-9))
+
+        if valid_fit:
+            det = cand[0, 0] * cand[1, 1] - cand[0, 1] * cand[1, 0]
+            if 0.88 <= det <= 1.12 and abs(cand[0, 1]) <= 0.22 and abs(cand[1, 0]) <= 0.22:
+                affine = cand
+
+    mid_x, mid_y = W * 0.5, H * 0.5
+    center_dx = float(affine[0, 0] * mid_x + affine[0, 1] * mid_y + affine[0, 2] - mid_x)
+    center_dy = float(affine[1, 0] * mid_x + affine[1, 1] * mid_y + affine[1, 2] - mid_y)
+    return affine, (center_dx, center_dy)
 
 
-def _sample_shifted_smooth(frame: np.ndarray, ys: np.ndarray, xs: np.ndarray, dx: int, dy: int) -> np.ndarray:
-    """Sample `frame` at (ys + dy, xs + dx) with a mild 5-point cross smoothing kernel."""
+def _sample_affine_smooth(frame: np.ndarray, ys: np.ndarray, xs: np.ndarray, affine: np.ndarray) -> np.ndarray:
+    """Bilinearly sample `frame` at `affine @ [xs, ys, 1]` with mild sub-pixel smoothing."""
     H, W = frame.shape
-    sy = np.clip(ys + dy, 0, H - 1)
-    sx = np.clip(xs + dx, 0, W - 1)
-    sy_m = np.clip(sy - 1, 0, H - 1)
-    sy_p = np.clip(sy + 1, 0, H - 1)
-    sx_m = np.clip(sx - 1, 0, W - 1)
-    sx_p = np.clip(sx + 1, 0, W - 1)
+    fx = affine[0, 0] * xs + affine[0, 1] * ys + affine[0, 2]
+    fy = affine[1, 0] * xs + affine[1, 1] * ys + affine[1, 2]
+
+    def _bilinear(px: np.ndarray, py: np.ndarray) -> np.ndarray:
+        cx = np.clip(px, 0.0, W - 1.001)
+        cy = np.clip(py, 0.0, H - 1.001)
+        x0 = np.floor(cx).astype(np.int32)
+        y0 = np.floor(cy).astype(np.int32)
+        tx = cx - x0
+        ty = cy - y0
+        v00 = frame[y0, x0]
+        v10 = frame[y0, x0 + 1]
+        v01 = frame[y0 + 1, x0]
+        v11 = frame[y0 + 1, x0 + 1]
+        return (1.0 - ty) * ((1.0 - tx) * v00 + tx * v10) + ty * ((1.0 - tx) * v01 + tx * v11)
+
+    s = 0.8
     return (
-        4.0 * frame[sy, sx] + frame[sy_m, sx] + frame[sy_p, sx] + frame[sy, sx_m] + frame[sy, sx_p]
+        4.0 * _bilinear(fx, fy)
+        + _bilinear(fx - s, fy)
+        + _bilinear(fx + s, fy)
+        + _bilinear(fx, fy - s)
+        + _bilinear(fx, fy + s)
     ) * 0.125
 
 
-def _select_peak_anchors(
-    diff: np.ndarray,
-    min_on_diff: float,
-    max_anchors: int = 300,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Select local-maximum bright pixels spread across the frame for shake alignment."""
-    H, W = diff.shape
-    if H < 3 or W < 3:
-        ys, xs = np.nonzero(diff >= min_on_diff)
-        return xs, ys, diff[ys, xs]
-
-    center = diff[1:-1, 1:-1]
-    is_peak = (
-        (center >= min_on_diff)
-        & (center >= diff[:-2, :-2])
-        & (center >= diff[:-2, 1:-1])
-        & (center >= diff[:-2, 2:])
-        & (center >= diff[1:-1, :-2])
-        & (center >= diff[1:-1, 2:])
-        & (center >= diff[2:, :-2])
-        & (center >= diff[2:, 1:-1])
-        & (center >= diff[2:, 2:])
-    )
-    py, px = np.nonzero(is_peak)
-    if py.size == 0:
-        ys, xs = np.nonzero(diff >= min_on_diff)
-        return xs[:max_anchors], ys[:max_anchors], diff[ys[:max_anchors], xs[:max_anchors]]
-
-    py = py + 1
-    px = px + 1
-    pw = diff[py, px]
-    if pw.size > max_anchors:
-        top = np.argpartition(pw, -max_anchors)[-max_anchors:]
-        px, py, pw = px[top], py[top], pw[top]
-    return px, py, pw
-
-
-def _check_code_valid(bits: np.ndarray, id_bits: int, total_leds: int) -> Optional[int]:
-    """Return `led_id` if all 3 check bits match and `led_id < total_leds`, else None."""
-    led_id = 0
-    for b in range(id_bits):
-        if bits[b]:
-            led_id |= 1 << b
-    if led_id >= total_leds:
-        return None
-    if (led_id.bit_count() & 1) != int(bits[id_bits]):
-        return None
-    if ((led_id & 0x55555555).bit_count() & 1) != int(bits[id_bits + 1]):
-        return None
-    if ((led_id & 0xAAAAAAAA).bit_count() & 1) != int(bits[id_bits + 2]):
-        return None
-    return led_id
-
-
-def _soft_decode_pixels(
+def _aggregate_dominant_clusters(
     deltas: np.ndarray,
     ys: np.ndarray,
     xs: np.ndarray,
@@ -242,69 +349,55 @@ def _soft_decode_pixels(
     *,
     min_bit_diff: float,
     min_pixels: int,
-    max_cluster_std: float,
+    cluster_radius: float = 10.0,
 ) -> Dict[int, Tuple[float, float]]:
-    """Decode per-pixel `(n_bits, N)` signed deltas with 1-bit soft-decision correction."""
-    n_bits, n_px = deltas.shape
+    """Decode parity-checked pixels and extract the dominant spatial cluster per LED ID."""
     abs_d = np.abs(deltas)
-    # Require at least (n_bits - 1) bits to exceed min_bit_diff
-    weak_counts = np.sum(abs_d < min_bit_diff, axis=0)
-    keep = weak_counts <= 1
-    if not np.any(keep):
+    med_conf = np.median(abs_d, axis=0)
+    req_diff = np.maximum(min_bit_diff, 0.10 * med_conf)
+    strong = np.all(abs_d >= req_diff[None, :], axis=0)
+    if not np.any(strong):
         return {}
 
-    deltas = deltas[:, keep]
-    abs_d = abs_d[:, keep]
-    ys = ys[keep]
-    xs = xs[keep]
-    weights = weights[keep]
+    code_bits = (deltas[:, strong] > 0).astype(np.uint8)
+    ys = ys[strong]
+    xs = xs[strong]
+    weights = weights[strong]
 
-    hard_bits = (deltas > 0).astype(np.uint8)
-    weak_idx = np.argmin(abs_d, axis=0)
-    # Compute second-smallest confidence per pixel
-    sorted_conf = np.partition(abs_d, 1, axis=0)
-    min_conf = sorted_conf[0]
-    second_conf = sorted_conf[1]
+    powers = (1 << np.arange(id_bits, dtype=np.int32))[:, None]
+    led_ids = np.sum(code_bits[:id_bits].astype(np.int32) * powers, axis=0)
+    parity_computed = np.sum(code_bits[:id_bits], axis=0) & 1
+    parity_ok = (parity_computed == code_bits[id_bits]) & (led_ids < total_leds)
 
-    decoded_ids = np.full(ys.size, -1, dtype=np.int32)
-    for k in range(ys.size):
-        b_arr = hard_bits[:, k]
-        w_i = int(weak_idx[k])
-        lid = _check_code_valid(b_arr, id_bits, total_leds)
-        if lid is not None:
-            decoded_ids[k] = lid
-            continue
-        # Try flipping the single weakest bit if it is genuinely low-confidence
-        if min_conf[k] < min_bit_diff or min_conf[k] < 0.6 * second_conf[k]:
-            b_try = b_arr.copy()
-            b_try[w_i] ^= 1
-            lid = _check_code_valid(b_try, id_bits, total_leds)
-            if lid is not None:
-                decoded_ids[k] = lid
+    ys = ys[parity_ok]
+    xs = xs[parity_ok]
+    weights = weights[parity_ok]
+    led_ids = led_ids[parity_ok]
 
-    ok = decoded_ids >= 0
-    ys = ys[ok]
-    xs = xs[ok]
-    weights = weights[ok]
-    led_ids = decoded_ids[ok]
-
+    rad_sq = cluster_radius * cluster_radius
     detected: Dict[int, Tuple[float, float]] = {}
     for led_id in np.unique(led_ids):
         mask = led_ids == led_id
-        if int(np.sum(mask)) < min_pixels:
-            continue
         lx = xs[mask].astype(np.float64)
         ly = ys[mask].astype(np.float64)
         lw = weights[mask].astype(np.float64)
-        w_sum = lw.sum()
-        cx = float(np.dot(lx, lw) / w_sum)
-        cy = float(np.dot(ly, lw) / w_sum)
 
-        if lx.size > 1:
-            std = float(np.sqrt(np.mean((lx - cx) ** 2 + (ly - cy) ** 2)))
-            if std > max_cluster_std:
-                continue
+        best_k = int(np.argmax(lw))
+        bx, by = lx[best_k], ly[best_k]
+        in_cluster = (lx - bx) ** 2 + (ly - by) ** 2 <= rad_sq
 
+        if int(np.sum(in_cluster)) < min_pixels:
+            continue
+        if int(np.sum(in_cluster)) == 1 and float(lw[best_k]) < 22.0 and min_pixels <= 1:
+            continue
+
+        in_w = float(lw[in_cluster].sum())
+        tot_w = float(lw.sum())
+        if in_w < 0.65 * tot_w:
+            continue
+
+        cx = float(np.dot(lx[in_cluster], lw[in_cluster]) / in_w)
+        cy = float(np.dot(ly[in_cluster], lw[in_cluster]) / in_w)
         detected[int(led_id)] = (cx, cy)
 
     return detected
@@ -317,17 +410,17 @@ def decode_frames(
     bit_lo_frames: Sequence[np.ndarray],
     total_leds: int,
     *,
-    min_on_diff: float = 18.0,
-    min_bit_diff: float = 6.0,
+    min_on_diff: float = 10.0,
+    min_bit_diff: float = 3.0,
     min_pixels: int = 1,
     max_cluster_std: float = 20.0,
-    max_shift: int = 10,
+    max_shift: int = 85,
 ) -> Dict[int, Tuple[float, float]]:
     """Decode per-LED 2D pixel centroids from complementary binary grayscale frames.
 
-    Automatically compensates for small handheld camera drift (`max_shift` px)
-    across frames by aligning each bit frame to the `on - off` LED constellation
-    and uses 3-check-bit soft-decision decoding to recover single weak bits.
+    Uses integral-image high-pass filtering to suppress diffuse glow, NMS peak
+    anchors + sequential IRLS 2D affine tracking to compensate for large handheld
+    camera drift/rotation/tilt, and dominant-cluster extraction per LED ID.
     """
     id_bits = num_id_bits(total_leds)
     n_bits = num_code_bits(total_leds)
@@ -336,28 +429,49 @@ def decode_frames(
 
     on_f = np.asarray(on_frame, dtype=np.float32)
     off_f = np.asarray(off_frame, dtype=np.float32)
-    diff = on_f - off_f
+    raw_diff = on_f - off_f
+    hp_diff = _highpass_frame(np.maximum(0.0, raw_diff), radius=10, bg_weight=0.85)
 
-    ys, xs = np.nonzero(diff >= min_on_diff)
+    ys, xs = np.nonzero((raw_diff >= min_on_diff) & (hp_diff >= max(5.0, min_on_diff * 0.55)))
     if ys.size == 0:
         return {}
 
-    weights = diff[ys, xs]
-    ref_xs, ref_ys, ref_w = _select_peak_anchors(diff, min_on_diff)
+    weights = hp_diff[ys, xs]
+    ref_xs, ref_ys, ref_w = _select_peak_anchors(hp_diff, max(8.0, min_on_diff * 0.7))
 
+    xs_f = xs.astype(np.float64)
+    ys_f = ys.astype(np.float64)
     deltas = np.empty((n_bits, ys.size), dtype=np.float32)
+    seed_dx, seed_dy = 0.0, 0.0
+
     for b in range(n_bits):
         hi_f = np.asarray(bit_hi_frames[b], dtype=np.float32)
         lo_f = np.asarray(bit_lo_frames[b], dtype=np.float32)
 
-        dx_hi, dy_hi = _estimate_frame_shift(hi_f - off_f, ref_xs, ref_ys, ref_w, max_shift=max_shift)
-        dx_lo, dy_lo = _estimate_frame_shift(lo_f - off_f, ref_xs, ref_ys, ref_w, max_shift=max_shift)
+        aff_hi, (seed_dx, seed_dy) = _estimate_affine_transform(
+            _highpass_frame(hi_f, radius=10, bg_weight=0.85),
+            ref_xs,
+            ref_ys,
+            ref_w,
+            seed_dx=seed_dx,
+            seed_dy=seed_dy,
+            max_shift=max_shift,
+        )
+        aff_lo, (seed_dx, seed_dy) = _estimate_affine_transform(
+            _highpass_frame(lo_f, radius=10, bg_weight=0.85),
+            ref_xs,
+            ref_ys,
+            ref_w,
+            seed_dx=seed_dx,
+            seed_dy=seed_dy,
+            max_shift=max_shift,
+        )
 
-        hi_v = _sample_shifted_smooth(hi_f, ys, xs, dx_hi, dy_hi)
-        lo_v = _sample_shifted_smooth(lo_f, ys, xs, dx_lo, dy_lo)
+        hi_v = _sample_affine_smooth(hi_f, ys_f, xs_f, aff_hi)
+        lo_v = _sample_affine_smooth(lo_f, ys_f, xs_f, aff_lo)
         deltas[b] = hi_v - lo_v
 
-    return _soft_decode_pixels(
+    return _aggregate_dominant_clusters(
         deltas,
         ys,
         xs,
@@ -366,7 +480,7 @@ def decode_frames(
         total_leds,
         min_bit_diff=min_bit_diff,
         min_pixels=min_pixels,
-        max_cluster_std=max_cluster_std,
+        cluster_radius=max(6.0, max_cluster_std * 0.5),
     )
 
 
@@ -377,53 +491,70 @@ def decode_rgb_frames(
     rgb_lo_frames: Sequence[np.ndarray],
     total_leds: int,
     *,
-    min_on_diff: float = 18.0,
-    min_bit_diff: float = 6.0,
+    min_on_diff: float = 10.0,
+    min_bit_diff: float = 3.0,
     min_pixels: int = 1,
     max_cluster_std: float = 20.0,
-    max_shift: int = 10,
+    max_shift: int = 85,
 ) -> Dict[int, Tuple[float, float]]:
-    """Decode per-LED 2D centroids from RGB 3-bit-per-frame complementary images.
-
-    Each input frame has shape `(H, W, 3)` in RGB order.
-    """
+    """Decode per-LED 2D centroids from RGB 3-bit-per-frame complementary images."""
     id_bits = num_id_bits(total_leds)
     n_bits = num_code_bits(total_leds)
     n_groups = (n_bits + 2) // 3
     if len(rgb_hi_frames) != n_groups or len(rgb_lo_frames) != n_groups:
         raise ValueError(f"Expected {n_groups} RGB frame pairs, got {len(rgb_hi_frames)} and {len(rgb_lo_frames)}")
 
-    def _to_luma(rgb: np.ndarray) -> np.ndarray:
-        arr = np.asarray(rgb, dtype=np.float32)
-        return 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
+    def _to_align_intensity(rgb: np.ndarray) -> np.ndarray:
+        return np.max(np.asarray(rgb, dtype=np.float32), axis=-1)
 
-    off_luma = _to_luma(off_frame)
-    on_luma = _to_luma(on_frame)
-    diff = on_luma - off_luma
+    off_luma = _to_align_intensity(off_frame)
+    on_luma = _to_align_intensity(on_frame)
+    raw_diff = on_luma - off_luma
+    hp_diff = _highpass_frame(np.maximum(0.0, raw_diff), radius=10, bg_weight=0.85)
 
-    ys, xs = np.nonzero(diff >= min_on_diff)
+    ys, xs = np.nonzero((raw_diff >= min_on_diff) & (hp_diff >= max(5.0, min_on_diff * 0.55)))
     if ys.size == 0:
         return {}
 
-    weights = diff[ys, xs]
-    ref_xs, ref_ys, ref_w = _select_peak_anchors(diff, min_on_diff)
+    weights = hp_diff[ys, xs]
+    ref_xs, ref_ys, ref_w = _select_peak_anchors(hp_diff, max(8.0, min_on_diff * 0.7))
 
+    xs_f = xs.astype(np.float64)
+    ys_f = ys.astype(np.float64)
     deltas = np.empty((n_bits, ys.size), dtype=np.float32)
+    seed_dx, seed_dy = 0.0, 0.0
+
     for g in range(n_groups):
         hi_rgb = np.asarray(rgb_hi_frames[g], dtype=np.float32)
         lo_rgb = np.asarray(rgb_lo_frames[g], dtype=np.float32)
-        dx_hi, dy_hi = _estimate_frame_shift(_to_luma(hi_rgb) - off_luma, ref_xs, ref_ys, ref_w, max_shift=max_shift)
-        dx_lo, dy_lo = _estimate_frame_shift(_to_luma(lo_rgb) - off_luma, ref_xs, ref_ys, ref_w, max_shift=max_shift)
+        aff_hi, (seed_dx, seed_dy) = _estimate_affine_transform(
+            _highpass_frame(_to_align_intensity(hi_rgb), radius=10, bg_weight=0.85),
+            ref_xs,
+            ref_ys,
+            ref_w,
+            seed_dx=seed_dx,
+            seed_dy=seed_dy,
+            max_shift=max_shift,
+        )
+        aff_lo, (seed_dx, seed_dy) = _estimate_affine_transform(
+            _highpass_frame(_to_align_intensity(lo_rgb), radius=10, bg_weight=0.85),
+            ref_xs,
+            ref_ys,
+            ref_w,
+            seed_dx=seed_dx,
+            seed_dy=seed_dy,
+            max_shift=max_shift,
+        )
 
         for ch in range(3):
             bit_idx = g * 3 + ch
             if bit_idx >= n_bits:
                 break
-            hi_v = _sample_shifted_smooth(hi_rgb[..., ch], ys, xs, dx_hi, dy_hi)
-            lo_v = _sample_shifted_smooth(lo_rgb[..., ch], ys, xs, dx_lo, dy_lo)
+            hi_v = _sample_affine_smooth(hi_rgb[..., ch], ys_f, xs_f, aff_hi)
+            lo_v = _sample_affine_smooth(lo_rgb[..., ch], ys_f, xs_f, aff_lo)
             deltas[bit_idx] = hi_v - lo_v
 
-    return _soft_decode_pixels(
+    return _aggregate_dominant_clusters(
         deltas,
         ys,
         xs,
@@ -432,7 +563,7 @@ def decode_rgb_frames(
         total_leds,
         min_bit_diff=min_bit_diff,
         min_pixels=min_pixels,
-        max_cluster_std=max_cluster_std,
+        cluster_radius=max(6.0, max_cluster_std * 0.5),
     )
 
 
@@ -1282,11 +1413,12 @@ def reconstruct_3d(
     _triangulate_all_visible()
 
     # Step 2: Incrementally register remaining views via PnP
-    while len(registered_poses) < num_views_total:
+    failed_views = set()
+    while len(registered_poses) + len(failed_views) < num_views_total:
         best_next = None
         best_shared_count = 0
         for v_idx in range(num_views_total):
-            if v_idx in registered_poses:
+            if v_idx in registered_poses or v_idx in failed_views:
                 continue
             shared_count = sum(1 for k in norm_views[v_idx] if k in points_3d)
             if shared_count > best_shared_count:
@@ -1303,7 +1435,8 @@ def reconstruct_3d(
 
         pnp_res = _estimate_pnp_ransac(pts3d_arr, pts2d_arr, thresh_norm, rng)
         if pnp_res is None:
-            break
+            failed_views.add(best_next)
+            continue
 
         R_next, t_next, _ = pnp_res
         registered_poses[best_next] = (R_next, t_next)
@@ -1347,14 +1480,35 @@ def reconstruct_3d(
             np.array(obs_2d_list, dtype=np.float64),
             huber_delta=huber_norm,
         )
+        for slot_c, v_idx in enumerate(reg_view_order):
+            registered_poses[v_idx] = poses_list[slot_c]
+        for slot_p, led_id in enumerate(led_order):
+            points_3d[led_id] = X_arr[slot_p]
+
+        # Re-triangulate any LEDs observed in >= 2 registered views that missed pre-BA thresholds
+        all_visible_leds = set()
+        for v_idx in reg_view_order:
+            all_visible_leds.update(norm_views[v_idx].keys())
+        for led_id in all_visible_leds:
+            if led_id in points_3d:
+                continue
+            obs = [
+                (registered_poses[v_idx][0], registered_poses[v_idx][1], norm_views[v_idx][led_id], focals[v_idx])
+                for v_idx in reg_view_order
+                if led_id in norm_views[v_idx]
+            ]
+            if len(obs) >= 2:
+                X_recovered = _triangulate_robust(obs)
+                if X_recovered is not None:
+                    points_3d[led_id] = X_recovered
 
     # Step 4: Final outlier filtering & reprojection error metrics
     final_points: Dict[int, np.ndarray] = {}
     per_led_views: Dict[int, int] = {}
     all_errors_px: List[float] = []
 
-    for slot_p, led_id in enumerate(led_order):
-        X_pt = X_arr[slot_p]
+    for led_id in sorted(points_3d.keys()):
+        X_pt = points_3d[led_id]
         led_errs = []
         for slot_c, v_idx in enumerate(reg_view_order):
             if led_id not in norm_views[v_idx]:
