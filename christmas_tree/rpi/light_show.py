@@ -27,6 +27,11 @@ class LightShow:
         with self._lock:
             self._stop_unlocked(clear_pixels=clear_pixels)
 
+    def update_coords(self, coords):
+        with self._lock:
+            self._stop_unlocked(clear_pixels=True)
+            self._coords = dict(coords)
+
     def _stop_unlocked(self, clear_pixels: bool = True):
         kill_child_processes()
         self._selected_effects = []

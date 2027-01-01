@@ -1,0 +1,317 @@
+import time
+from pathlib import Path
+from typing import Dict, Tuple
+
+import numpy as np
+import pytest
+
+from christmas_tree.common.scanner import (
+    CameraView,
+    decode_frames,
+    get_pattern_mask,
+    get_scan_sequence,
+    led_bit,
+    num_code_bits,
+    num_id_bits,
+    reconstruct_3d,
+)
+from christmas_tree.common.utils import load_coordinates
+
+
+# ---------------------------------------------------------------------------
+# Helpers for synthetic camera projection & Procrustes comparison
+# ---------------------------------------------------------------------------
+
+
+def _look_at_pose(cam_pos: np.ndarray, target: np.ndarray, world_up: np.ndarray = None):
+    """Build (R, t) for a camera at `cam_pos` looking at `target` (+X right, +Y down, +Z forward)."""
+    if world_up is None:
+        world_up = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    z_axis = target - cam_pos
+    z_axis = z_axis / np.linalg.norm(z_axis)
+    x_axis = np.cross(z_axis, world_up)
+    x_axis = x_axis / np.linalg.norm(x_axis)
+    y_axis = np.cross(z_axis, x_axis)  # points down in image
+    R = np.vstack([x_axis, y_axis, z_axis])
+    t = -R @ cam_pos
+    return R, t
+
+
+def _simulate_view(
+    gt_points: Dict[int, np.ndarray],
+    cam_pos: np.ndarray,
+    target: np.ndarray,
+    *,
+    width: int = 640,
+    height: int = 480,
+    focal_length: float = 768.0,
+    occlusion_rate: float = 0.0,
+    noise_px: float = 0.0,
+    outlier_rate: float = 0.0,
+    world_up: np.ndarray = None,
+    rng: np.random.Generator = None,
+) -> CameraView:
+    if rng is None:
+        rng = np.random.default_rng(0)
+    R, t = _look_at_pose(cam_pos, target, world_up=world_up)
+    cx, cy = width * 0.5, height * 0.5
+
+    detected: Dict[int, Tuple[float, float]] = {}
+    for led_id, X in gt_points.items():
+        if occlusion_rate > 0 and rng.random() < occlusion_rate:
+            continue
+        Xc = R @ X + t
+        if Xc[2] <= 0.1:
+            continue
+        px = focal_length * (Xc[0] / Xc[2]) + cx
+        py = focal_length * (Xc[1] / Xc[2]) + cy
+        if not (5 <= px <= width - 5 and 5 <= py <= height - 5):
+            continue
+        if outlier_rate > 0 and rng.random() < outlier_rate:
+            px = float(rng.uniform(20, width - 20))
+            py = float(rng.uniform(20, height - 20))
+        elif noise_px > 0:
+            px += float(rng.normal(0.0, noise_px))
+            py += float(rng.normal(0.0, noise_px))
+        detected[led_id] = (float(px), float(py))
+
+    return CameraView(width=width, height=height, points=detected, focal_length=focal_length)
+
+
+def _procrustes_rmse(est: np.ndarray, gt: np.ndarray) -> float:
+    """Compute similarity-invariant (rotation + translation + uniform scale) RMSE."""
+    est_c = est - est.mean(axis=0)
+    gt_c = gt - gt.mean(axis=0)
+    est_norm = np.linalg.norm(est_c)
+    gt_norm = np.linalg.norm(gt_c)
+    est_n = est_c / est_norm
+    gt_n = gt_c / gt_norm
+
+    U, _, Vt = np.linalg.svd(est_n.T @ gt_n)
+    R = Vt.T @ U.T
+    if np.linalg.det(R) < 0:
+        Vt[-1, :] *= -1
+        R = Vt.T @ U.T
+    aligned = (est_n @ R.T) * gt_norm
+    return float(np.sqrt(np.mean(np.sum((aligned - gt_c) ** 2, axis=1))))
+
+
+def _make_synthetic_cone_tree(n_leds: int = 500, seed: int = 123) -> Dict[int, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    pts = {}
+    for i in range(n_leds):
+        y = rng.uniform(-0.85, 0.85)
+        # Cone narrower at top (+y), wider at bottom (-y)
+        max_r = 0.55 * (1.0 - (y + 0.85) / 1.85) + 0.05
+        r = max_r * np.sqrt(rng.uniform(0.35, 1.0))
+        theta = rng.uniform(0, 2 * np.pi)
+        pts[i] = np.array([r * np.cos(theta), y, r * np.sin(theta)], dtype=np.float64)
+    return pts
+
+
+# ---------------------------------------------------------------------------
+# 1. Encoding & Decoding Tests
+# ---------------------------------------------------------------------------
+
+
+def test_encoding_bit_counts_and_uniqueness():
+    assert num_id_bits(500) == 9
+    assert num_code_bits(500) == 10
+    seq = get_scan_sequence(500)
+    assert len(seq) == 22
+    assert seq[0] == {"kind": "off"}
+    assert seq[1] == {"kind": "on"}
+
+    id_bits = num_id_bits(500)
+    codes = set()
+    for i in range(500):
+        code = tuple(led_bit(i, b, id_bits) for b in range(id_bits + 1))
+        codes.add(code)
+        # Even parity check
+        assert sum(code[:id_bits]) % 2 == code[id_bits]
+    assert len(codes) == 500
+
+    # Complementary masks are exact opposites and roughly balanced
+    for b in range(id_bits + 1):
+        m1 = get_pattern_mask(500, b, 1)
+        m0 = get_pattern_mask(500, b, 0)
+        assert all(a != c for a, c in zip(m1, m0))
+        assert 200 <= sum(m1) <= 300
+
+
+def test_decode_frames_recovers_centroids_and_rejects_corrupted_parity():
+    total_leds = 64
+    H, W = 120, 160
+    rng = np.random.default_rng(7)
+    n_bits = num_code_bits(total_leds)
+    id_bits = num_id_bits(total_leds)
+
+    # Place 40 non-overlapping LEDs on a grid with jitter
+    true_pos = {}
+    for idx in range(40):
+        row, col = divmod(idx, 8)
+        cx = 16.0 + col * 18.0 + rng.uniform(-2.0, 2.0)
+        cy = 16.0 + row * 20.0 + rng.uniform(-2.0, 2.0)
+        true_pos[idx] = (cx, cy)
+
+    yy, xx = np.mgrid[0:H, 0:W]
+    # Non-zero ambient background to verify background subtraction works
+    ambient = 30.0 + 10.0 * (xx / W)
+    off_frame = ambient + rng.normal(0.0, 1.0, size=(H, W))
+
+    def render_mask(lit_ids):
+        img = ambient + rng.normal(0.0, 1.0, size=(H, W))
+        for lid in lit_ids:
+            cx, cy = true_pos[lid]
+            blob = 180.0 * np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2.0 * 1.4**2))
+            img += blob
+        return np.clip(img, 0, 255)
+
+    on_frame = render_mask(true_pos.keys())
+    bit_hi = []
+    bit_lo = []
+    for b in range(n_bits):
+        hi_ids = [lid for lid in true_pos if led_bit(lid, b, id_bits) == 1]
+        lo_ids = [lid for lid in true_pos if led_bit(lid, b, id_bits) == 0]
+        bit_hi.append(render_mask(hi_ids))
+        bit_lo.append(render_mask(lo_ids))
+
+    # Corrupt bit 0 for LED 5 by swapping hi/lo around its position -> parity should reject it!
+    cx5, cy5 = true_pos[5]
+    patch = ((xx - cx5) ** 2 + (yy - cy5) ** 2) < 25.0
+    bit_hi[0][patch], bit_lo[0][patch] = bit_lo[0][patch].copy(), bit_hi[0][patch].copy()
+
+    detected = decode_frames(off_frame, on_frame, bit_hi, bit_lo, total_leds)
+
+    assert 5 not in detected  # parity caught the single-bit flip
+    assert len(detected) == 39
+    for lid, (tx, ty) in true_pos.items():
+        if lid == 5:
+            continue
+        dx, dy = detected[lid]
+        assert abs(dx - tx) < 0.35
+        assert abs(dy - ty) < 0.35
+
+
+# ---------------------------------------------------------------------------
+# 2. Multi-View 3D Reconstruction Tests
+# ---------------------------------------------------------------------------
+
+
+def test_reconstruct_3d_arbitrary_handheld_views_with_occlusion_noise_and_outliers():
+    gt_points = _make_synthetic_cone_tree(n_leds=500, seed=42)
+    rng = np.random.default_rng(99)
+
+    # 4 arbitrary handheld camera positions around the tree (irregular angles, heights, distances, slight roll)
+    cam_specs = [
+        (0.0, 2.8, 0.05, np.array([0.02, 1.0, 0.0])),
+        (78.0, 3.1, -0.10, np.array([-0.03, 1.0, 0.02])),
+        (173.0, 2.6, 0.12, np.array([0.01, 1.0, -0.02])),
+        (261.0, 3.0, -0.05, np.array([-0.02, 1.0, -0.01])),
+    ]
+    target = np.array([0.0, 0.0, 0.0])
+
+    views = []
+    for angle_deg, dist, cam_y, up_vec in cam_specs:
+        rad = np.deg2rad(angle_deg)
+        cam_pos = np.array([dist * np.sin(rad), cam_y, dist * np.cos(rad)], dtype=np.float64)
+        views.append(
+            _simulate_view(
+                gt_points,
+                cam_pos,
+                target,
+                occlusion_rate=0.35,
+                noise_px=0.8,
+                outlier_rate=0.02,
+                world_up=up_vec,
+                rng=rng,
+            )
+        )
+
+    t0 = time.perf_counter()
+    res = reconstruct_3d(views, reproj_threshold_px=6.0, seed=1)
+    elapsed = time.perf_counter() - t0
+
+    assert res.num_views_used == 4
+    assert res.num_views_total == 4
+    # With 35% occlusion across 4 views, ~88% of LEDs are visible in >= 2 views
+    assert len(res.coords) >= 400
+    assert res.median_reprojection_error_px < 1.5
+    assert elapsed < 5.0  # fast enough even for Pi 3
+
+    # Verify 3D accuracy against ground truth via Procrustes RMSE
+    common = sorted(res.coords.keys())
+    est_arr = np.array([res.coords[i] for i in common])
+    gt_arr = np.array([gt_points[i] for i in common])
+    rmse = _procrustes_rmse(est_arr, gt_arr)
+    assert rmse < 0.03
+
+    # Verify vertical alignment (+y is upright and scaled to ~[-0.85, 0.85])
+    y_corr = float(np.corrcoef(est_arr[:, 1], gt_arr[:, 1])[0, 1])
+    assert y_corr > 0.995
+    assert -1.05 < est_arr[:, 1].min() < -0.7
+    assert 0.7 < est_arr[:, 1].max() < 1.05
+
+
+def test_reconstruct_3d_on_real_coordinates_csv():
+    coords_path = Path("coordinates.csv")
+    if not coords_path.exists():
+        pytest.skip("coordinates.csv not present")
+
+    raw = load_coordinates(str(coords_path))
+    # Undo the legacy x*6, z*6 scaling to get realistic physical tree proportions
+    gt_points = {i: np.array([x / 3.0, y, z / 3.0], dtype=np.float64) for i, (x, y, z) in raw.items()}
+
+    rng = np.random.default_rng(7)
+    angles_deg = [12.0, 88.0, 165.0, 235.0, 310.0]
+    views = []
+    for a in angles_deg:
+        rad = np.deg2rad(a)
+        cam_pos = np.array([3.2 * np.sin(rad), rng.uniform(-0.15, 0.15), 3.2 * np.cos(rad)])
+        views.append(
+            _simulate_view(
+                gt_points,
+                cam_pos,
+                np.zeros(3),
+                occlusion_rate=0.30,
+                noise_px=0.7,
+                rng=rng,
+            )
+        )
+
+    res = reconstruct_3d(views)
+    assert res.num_views_used == 5
+    assert len(res.coords) >= int(0.85 * len(gt_points))
+    assert res.median_reprojection_error_px < 1.2
+
+    common = sorted(res.coords.keys())
+    est_arr = np.array([res.coords[i] for i in common])
+    gt_arr = np.array([gt_points[i] for i in common])
+    assert _procrustes_rmse(est_arr, gt_arr) < 0.03
+    assert float(np.corrcoef(est_arr[:, 1], gt_arr[:, 1])[0, 1]) > 0.995
+
+
+def test_reconstruct_single_view_2d_fallback():
+    gt_points = _make_synthetic_cone_tree(n_leds=100, seed=5)
+    view = _simulate_view(gt_points, np.array([0.0, 0.0, 3.0]), np.zeros(3))
+    res = reconstruct_3d([view])
+
+    assert res.num_views_used == 1
+    assert len(res.coords) == len(view.points)
+    for x, y, z in res.coords.values():
+        assert z == 0.0
+    # Upright check: correlation between reconstructed y and ground-truth y should be positive
+    common = sorted(res.coords.keys())
+    est_y = np.array([res.coords[i][1] for i in common])
+    gt_y = np.array([gt_points[i][1] for i in common])
+    assert float(np.corrcoef(est_y, gt_y)[0, 1]) > 0.98
+
+
+def test_reconstruct_invalid_inputs():
+    with pytest.raises(ValueError):
+        reconstruct_3d([])
+
+    v1 = CameraView(640, 480, {0: (100.0, 100.0), 1: (200.0, 200.0)})
+    v2 = CameraView(640, 480, {0: (110.0, 100.0), 1: (210.0, 200.0)})
+    with pytest.raises(ValueError):
+        reconstruct_3d([v1, v2])

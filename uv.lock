@@ -447,6 +447,7 @@ camera = [
     { name = "requests" },
 ]
 dev = [
+    { name = "flask" },
     { name = "pre-commit" },
     { name = "pytest" },
 ]
@@ -478,6 +479,7 @@ camera = [
     { name = "requests", specifier = ">=2.31.0" },
 ]
 dev = [
+    { name = "flask", specifier = ">=3.0.0" },
     { name = "pre-commit", specifier = ">=3.5.0" },
     { name = "pytest", specifier = ">=8.3.5" },
 ]

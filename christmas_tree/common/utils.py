@@ -75,6 +75,16 @@ def load_coordinates(path: str) -> Dict[int, Tuple[float]]:
     return coords
 
 
+def save_coordinates(path: str, coords: Dict[int, Tuple[float, float, float]]) -> None:
+    """Atomically write LED coordinates to `path` in the repository's CSV format."""
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w") as file:
+        for i in sorted(coords):
+            x, y, z = coords[i]
+            file.write(f"{i}, {x}, {y}, {z}\n")
+    os.replace(tmp_path, path)
+
+
 def kill_child_processes():
     process = psutil.Process()
     children = process.children(recursive=True)

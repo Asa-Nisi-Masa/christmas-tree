@@ -1,4 +1,6 @@
 coordinates.csv
+coordinates.backup.*.csv
+certs/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
