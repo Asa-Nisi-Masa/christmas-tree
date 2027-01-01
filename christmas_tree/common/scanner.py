@@ -1239,29 +1239,29 @@ def _align_and_scale_tree(
 
     # Remove gross 3D spatial outliers (e.g. near-parallel 2-view depth blowups
     # that still pass reprojection checks) before final min/max vertical scaling.
+    # Use median + IQR (25th-75th percentile) so even 5-15% outliers cannot hijack the scale.
     if len(aligned) >= 10:
         cx_c = float(np.median(aligned[:, 0]))
         cz_c = float(np.median(aligned[:, 2]))
-        y_lo_c, y_hi_c = np.percentile(aligned[:, 1], [2, 98])
-        cy_c = 0.5 * float(y_lo_c + y_hi_c)
-        coarse_half_h = max(0.5 * float(y_hi_c - y_lo_c), 1e-6)
-        coarse = (aligned - np.array([cx_c, cy_c, cz_c], dtype=np.float64)) / coarse_half_h
+        y_q25, y_med, y_q75 = np.percentile(aligned[:, 1], [25, 50, 75])
+        y_iqr = max(float(y_q75 - y_q25), 1e-6)
 
-        radii = np.hypot(coarse[:, 0], coarse[:, 2])
-        r_p95 = float(np.percentile(radii, 95))
-        keep = (np.abs(coarse[:, 1]) <= 1.5) & (radii <= max(2.2 * r_p95, 2.0))
+        radii = np.hypot(aligned[:, 0] - cx_c, aligned[:, 2] - cz_c)
+        r_q75 = float(np.percentile(radii, 75))
+        max_r = max(3.0 * r_q75, 2.5 * y_iqr)
+        keep = (np.abs(aligned[:, 1] - y_med) <= 3.0 * y_iqr) & (radii <= max_r)
 
         # Nearest-neighbor statistical outlier removal for isolated floating points
         kept_idx = np.flatnonzero(keep)
         if len(kept_idx) >= 10:
-            pts_k = coarse[kept_idx]
+            pts_k = (aligned[kept_idx] - np.array([cx_c, y_med, cz_c], dtype=np.float64)) / y_iqr
             dists = np.linalg.norm(pts_k[:, None, :] - pts_k[None, :, :], axis=2)
             k_nn = min(5, len(kept_idx) - 1)
-            nn_mean = np.partition(dists, k_nn, axis=1)[:, 1 : k_nn + 1].mean(axis=1)
+            # Self-distance (0.0) is always in the k_nn+1 smallest entries, so sum / k_nn is exact
+            nn_mean = np.partition(dists, k_nn, axis=1)[:, : k_nn + 1].sum(axis=1) / k_nn
             med_nn = float(np.median(nn_mean))
             mad_nn = float(np.median(np.abs(nn_mean - med_nn)))
-            p95_nn = float(np.percentile(nn_mean, 95))
-            nn_thresh = max(med_nn + 10.0 * 1.4826 * mad_nn, 3.0 * p95_nn, 0.25)
+            nn_thresh = max(med_nn + 10.0 * 1.4826 * mad_nn, 5.5 * med_nn, 0.25)
             keep[kept_idx[nn_mean > nn_thresh]] = False
 
         if int(np.sum(keep)) >= 4:

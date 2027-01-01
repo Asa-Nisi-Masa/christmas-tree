@@ -479,20 +479,22 @@ def test_reconstruct_invalid_inputs():
 def test_align_and_scale_tree_filters_spatial_outliers_and_scales_exact_minmax():
     from christmas_tree.common.scanner import _align_and_scale_tree
 
-    gt_points = _make_synthetic_cone_tree(n_leds=100, seed=5)
+    gt_points = _make_synthetic_cone_tree(n_leds=200, seed=5)
     # Camera +Y is down, so negate y to place cone in camera world coordinates
     pts_3d = {lid: np.array([p[0], -p[1], p[2]], dtype=np.float64) for lid, p in gt_points.items()}
-    # Inject a depth-blowup abyss outlier and a far horizontal outlier
-    pts_3d[998] = np.array([0.0, 6.0, 0.0], dtype=np.float64)  # y = -6.0 after +y up flip
-    pts_3d[999] = np.array([5.0, 0.0, 0.0], dtype=np.float64)
+    # Inject 6% depth-blowup outliers (enough to hijack p2/p98 and r_p95!)
+    for k in range(12):
+        pts_3d[900 + k] = np.array([2.0 + 0.5 * k, 8.0 + k, -20.0 - 2.0 * k], dtype=np.float64)
 
     poses = [(np.eye(3, dtype=np.float64), np.array([0.0, 0.0, 3.0]))]
     coords_out, _ = _align_and_scale_tree(pts_3d, poses, target_half_height=1.0)
 
-    assert 998 not in coords_out
-    assert 999 not in coords_out
-    assert len(coords_out) == 100
+    for k in range(12):
+        assert (900 + k) not in coords_out
+    assert len(coords_out) == 200
 
-    ys = np.array([p[1] for p in coords_out.values()])
-    assert np.isclose(ys.min(), -1.0, atol=1e-6)
-    assert np.isclose(ys.max(), 1.0, atol=1e-6)
+    arr = np.array(list(coords_out.values()))
+    assert np.isclose(arr[:, 1].min(), -1.0, atol=1e-6)
+    assert np.isclose(arr[:, 1].max(), 1.0, atol=1e-6)
+    # Real tree proportions preserved (not squashed into a thin vertical strip)
+    assert np.percentile(np.hypot(arr[:, 0], arr[:, 2]), 75) > 0.3
