@@ -7,7 +7,12 @@ from christmas_tree.common.utils import decayed_color, effect, random_color
 
 @effect(name="Color Bloom")
 def color_bloom(pixels, coords):
-    bloom_center = np.random.uniform(-1, 1, 3)
+    coord_list = list(coords.values())
+
+    def _random_center():
+        return np.array(coord_list[np.random.randint(len(coord_list))], dtype=np.float64)
+
+    bloom_center = _random_center()
     bloom_color = random_color()
     max_radius = 1.5
     expansion_speed = 0.075
@@ -28,7 +33,7 @@ def color_bloom(pixels, coords):
 
         bloom_radius += expansion_speed
         if bloom_radius > max_radius:
-            bloom_center = np.random.uniform(-1, 1, 3)
+            bloom_center = _random_center()
             bloom_color = random_color()
             bloom_radius = 0.0
 

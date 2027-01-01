@@ -1018,7 +1018,7 @@ def _bundle_adjustment(
 def _align_and_scale_tree(
     points_3d: Dict[int, np.ndarray],
     poses: Sequence[Tuple[np.ndarray, np.ndarray]],
-    target_half_height: float = 0.85,
+    target_half_height: float = 1.0,
 ) -> Tuple[Dict[int, Tuple[float, float, float]], List[Tuple[float, float, float]]]:
     """Align reconstructed tree so +y is up, centered at origin, scaled to target_half_height."""
     if not points_3d:
@@ -1078,7 +1078,7 @@ def reconstruct_3d(
     views: Sequence[CameraView],
     *,
     reproj_threshold_px: float = 12.0,
-    target_half_height: float = 0.85,
+    target_half_height: float = 1.0,
     seed: int = 42,
 ) -> ReconstructionResult:
     """Reconstruct 3D LED coordinates from 1 or more handheld camera views.

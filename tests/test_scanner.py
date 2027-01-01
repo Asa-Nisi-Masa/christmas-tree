@@ -335,11 +335,11 @@ def test_reconstruct_3d_arbitrary_handheld_views_with_occlusion_noise_and_outlie
     rmse = _procrustes_rmse(est_arr, gt_arr)
     assert rmse < 0.03
 
-    # Verify vertical alignment (+y is upright and scaled to ~[-0.85, 0.85])
+    # Verify vertical alignment (+y is upright and scaled to ~[-1.0, 1.0])
     y_corr = float(np.corrcoef(est_arr[:, 1], gt_arr[:, 1])[0, 1])
     assert y_corr > 0.995
-    assert -1.05 < est_arr[:, 1].min() < -0.7
-    assert 0.7 < est_arr[:, 1].max() < 1.05
+    assert -1.2 < est_arr[:, 1].min() < -0.85
+    assert 0.85 < est_arr[:, 1].max() < 1.2
 
 
 def test_reconstruct_3d_on_real_coordinates_csv():
