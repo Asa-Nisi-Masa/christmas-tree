@@ -194,52 +194,20 @@
                     </div>
                 </div>
 
-                <details class="draw-controls scan-card scan-settings">
-                    <summary class="section-label">Scan Settings</summary>
-                    <div class="scan-settings-body">
-                        <div class="control-row">
-                            <div class="control-label-row">
-                                <span class="section-label">Flash Mode</span>
-                            </div>
-                            <div class="draw-actions">
-                                <label class="toggle-chip">
-                                    <input type="radio" name="scan-mode" value="rg" checked>
-                                    <span>RG 2-Bit (Recommended)</span>
-                                </label>
-                                <label class="toggle-chip">
-                                    <input type="radio" name="scan-mode" value="mono">
-                                    <span>Warm Mono (Max LEDs)</span>
-                                </label>
-                            </div>
+                <div id="scan-debug-card" class="draw-controls scan-card" hidden>
+                    <div class="control-row">
+                        <div class="control-label-row">
+                            <span class="section-label">Debug Mode</span>
+                            <span id="scan-remote-status" class="section-hint">Off</span>
                         </div>
-                        <div class="control-row">
-                            <div class="control-label-row">
-                                <label for="scan-brightness-slider" class="section-label">LED Brightness</label>
-                                <span id="scan-brightness-value" class="control-value">180</span>
-                            </div>
-                            <input id="scan-brightness-slider" class="slider" type="range" min="40" max="255" step="5" value="180">
-                        </div>
-                        <div class="control-row">
-                            <div class="control-label-row">
-                                <label for="scan-settle-slider" class="section-label">Frame Settle Delay</label>
-                                <span id="scan-settle-value" class="control-value">90ms</span>
-                            </div>
-                            <input id="scan-settle-slider" class="slider" type="range" min="60" max="300" step="10" value="90">
-                        </div>
-                        <div id="scan-remote-row" class="control-row" hidden>
-                            <div class="control-label-row">
-                                <span class="section-label">Remote Lab</span>
-                                <span id="scan-remote-status" class="section-hint">Off</span>
-                            </div>
-                            <div class="draw-actions">
-                                <label class="toggle-chip">
-                                    <input id="scan-remote-toggle" type="checkbox">
-                                    <span>Auto-capture from laptop</span>
-                                </label>
-                            </div>
+                        <div class="draw-actions">
+                            <label class="toggle-chip">
+                                <input id="scan-remote-toggle" type="checkbox">
+                                <span>Auto-capture from laptop</span>
+                            </label>
                         </div>
                     </div>
-                </details>
+                </div>
             </section>
         </main>
     </div>

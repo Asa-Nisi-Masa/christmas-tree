@@ -1,4 +1,7 @@
 window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved }) {
+    const SCAN_MODE = "rg";
+    const DEFAULT_BRIGHTNESS = 180;
+    const DEFAULT_SETTLE_MS = 90;
     const MAX_CAPTURE_DIM = 960;
     const MIN_ON_HP = 2.0;
     const MIN_BIT_DIFF = 2.0;
@@ -32,17 +35,12 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
     const rotateSlider = document.getElementById("scan-rotate-slider");
     const rotateValue = document.getElementById("scan-rotate-value");
 
-    const modeRadios = Array.from(document.querySelectorAll('input[name="scan-mode"]'));
-    const brightnessSlider = document.getElementById("scan-brightness-slider");
-    const brightnessValue = document.getElementById("scan-brightness-value");
-    const settleSlider = document.getElementById("scan-settle-slider");
-    const settleValue = document.getElementById("scan-settle-value");
-    const remoteRow = document.getElementById("scan-remote-row");
+    const debugCard = document.getElementById("scan-debug-card");
     const remoteToggle = document.getElementById("scan-remote-toggle");
     const remoteStatusEl = document.getElementById("scan-remote-status");
-    const debugLabEnabled = new URLSearchParams(window.location.search).get("debug") === "1";
-    if (remoteRow && debugLabEnabled) {
-        remoteRow.hidden = false;
+    const debugModeEnabled = new URLSearchParams(window.location.search).get("debug") === "1";
+    if (debugCard && debugModeEnabled) {
+        debugCard.hidden = false;
     }
 
     const offscreen = document.createElement("canvas");
@@ -100,11 +98,6 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
         });
     }
 
-    function getSelectedMode() {
-        const checked = modeRadios.find((r) => r.checked);
-        return checked ? checked.value : "rg";
-    }
-
     function setBanner(text) {
         if (!text) {
             statusBanner.hidden = true;
@@ -120,12 +113,11 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
     }
 
     async function ensureConfig() {
-        const mode = getSelectedMode();
-        if (config && configMode === mode) return config;
-        const res = await fetch(`/scan/config?mode=${encodeURIComponent(mode)}`, { cache: "no-store" });
+        if (config && configMode === SCAN_MODE) return config;
+        const res = await fetch(`/scan/config?mode=${encodeURIComponent(SCAN_MODE)}`, { cache: "no-store" });
         if (!res.ok) throw new Error(`Failed to load scan config (HTTP ${res.status})`);
         config = await res.json();
-        configMode = mode;
+        configMode = SCAN_MODE;
         return config;
     }
 
@@ -831,8 +823,8 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
         offscreen.width = capW;
         offscreen.height = capH;
 
-        const brightness = Number(brightnessSlider.value) || 180;
-        const settleMs = Number(settleSlider.value) || 90;
+        const brightness = DEFAULT_BRIGHTNESS;
+        const settleMs = DEFAULT_SETTLE_MS;
 
         try {
             const cfg = await ensureConfig();
@@ -1095,25 +1087,10 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
     previewBtn.addEventListener("click", () => runReconstruct(false));
     saveBtn.addEventListener("click", () => runReconstruct(true));
 
-    for (const radio of modeRadios) {
-        radio.addEventListener("change", () => {
-            config = null;
-            ensureConfig().catch(() => {});
-        });
-    }
-
     rotateSlider.addEventListener("input", () => {
         previewAngleDeg = Number(rotateSlider.value);
         rotateValue.textContent = `${previewAngleDeg}\u00B0`;
         renderPreview();
-    });
-
-    brightnessSlider.addEventListener("input", () => {
-        brightnessValue.textContent = brightnessSlider.value;
-    });
-
-    settleSlider.addEventListener("input", () => {
-        settleValue.textContent = `${settleSlider.value}ms`;
     });
 
     async function requestWakeLock() {
@@ -1186,7 +1163,7 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
             for (let i = 0; i < steps.length; i++) {
                 const step = steps[i];
                 const label = step.label || `step_${String(i).padStart(3, "0")}`;
-                const msg = `Remote Lab [${runId}]: capture ${i + 1}/${steps.length} (${label})`;
+                const msg = `Debug Mode [${runId}]: capture ${i + 1}/${steps.length} (${label})`;
                 setBanner(msg);
                 if (remoteStatusEl) remoteStatusEl.textContent = msg;
 
@@ -1217,7 +1194,7 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
 
             for (let i = 0; i < captured.length; i++) {
                 const item = captured[i];
-                const msg = `Remote Lab [${runId}]: upload ${i + 1}/${captured.length}`;
+                const msg = `Debug Mode [${runId}]: upload ${i + 1}/${captured.length}`;
                 setBanner(msg);
                 if (remoteStatusEl) remoteStatusEl.textContent = msg;
                 const fname = `${String(item.index).padStart(3, "0")}_${item.label}`;
@@ -1256,7 +1233,7 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
                 }),
             });
 
-            setBanner(`Remote Lab [${runId}]: done (${captured.length} frames)`);
+            setBanner(`Debug Mode [${runId}]: done (${captured.length} frames)`);
             if (remoteStatusEl) remoteStatusEl.textContent = `Connected — last run ${runId} (${captured.length} frames)`;
         } catch (err) {
             await sendPattern({ kind: "off" }).catch(() => {});
@@ -1265,7 +1242,7 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ status: "error", error: String(err.message || err) }),
             }).catch(() => {});
-            setBanner(`Remote Lab error: ${err.message}`);
+            setBanner(`Debug Mode error: ${err.message}`);
             if (remoteStatusEl) remoteStatusEl.textContent = `Error: ${err.message}`;
         } finally {
             isScanning = false;
