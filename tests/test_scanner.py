@@ -193,6 +193,45 @@ def test_decode_frames_recovers_centroids_and_rejects_corrupted_parity():
         assert abs(dy - ty) < 0.35
 
 
+def test_decode_frames_handles_handheld_camera_shake():
+    total_leds = 64
+    H, W = 120, 160
+    rng = np.random.default_rng(19)
+    n_bits = num_code_bits(total_leds)
+    id_bits = num_id_bits(total_leds)
+
+    true_pos = {}
+    for idx in range(36):
+        row, col = divmod(idx, 6)
+        true_pos[idx] = (24.0 + col * 20.0, 20.0 + row * 16.0)
+
+    yy, xx = np.mgrid[0:H, 0:W]
+    off_frame = np.full((H, W), 25.0) + rng.normal(0.0, 1.0, size=(H, W))
+
+    def render_shifted(lit_ids, shift_x, shift_y):
+        img = np.full((H, W), 25.0) + rng.normal(0.0, 1.0, size=(H, W))
+        for lid in lit_ids:
+            cx, cy = true_pos[lid]
+            img += 170.0 * np.exp(-((xx - (cx + shift_x)) ** 2 + (yy - (cy + shift_y)) ** 2) / (2.0 * 1.4**2))
+        return np.clip(img, 0, 255)
+
+    on_frame = render_shifted(true_pos.keys(), 0.0, 0.0)
+    bit_hi, bit_lo = [], []
+    for b in range(n_bits):
+        hi_ids = [lid for lid in true_pos if led_bit(lid, b, id_bits) == 1]
+        lo_ids = [lid for lid in true_pos if led_bit(lid, b, id_bits) == 0]
+        # Random handheld shake up to +/- 6 pixels per frame
+        bit_hi.append(render_shifted(hi_ids, rng.uniform(-6, 6), rng.uniform(-6, 6)))
+        bit_lo.append(render_shifted(lo_ids, rng.uniform(-6, 6), rng.uniform(-6, 6)))
+
+    detected = decode_frames(off_frame, on_frame, bit_hi, bit_lo, total_leds)
+    assert len(detected) == 36
+    for lid, (tx, ty) in true_pos.items():
+        dx, dy = detected[lid]
+        assert abs(dx - tx) < 0.5
+        assert abs(dy - ty) < 0.5
+
+
 # ---------------------------------------------------------------------------
 # 2. Multi-View 3D Reconstruction Tests
 # ---------------------------------------------------------------------------

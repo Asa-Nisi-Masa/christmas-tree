@@ -69,6 +69,67 @@ def get_scan_sequence(total_leds: int) -> List[Dict]:
     return seq
 
 
+def _estimate_frame_shift(
+    frame: np.ndarray,
+    ref_xs: np.ndarray,
+    ref_ys: np.ndarray,
+    ref_weights: np.ndarray,
+    max_shift: int = 10,
+) -> Tuple[int, int]:
+    """Estimate integer (dx, dy) translation of `frame` relative to reference LED pixels.
+
+    Uses a fast coarse-to-fine search maximizing weighted intensity at shifted
+    reference coordinates, compensating for handheld camera drift during a scan.
+    """
+    if ref_xs.size == 0 or max_shift <= 0:
+        return (0, 0)
+
+    H, W = frame.shape
+    best_dx, best_dy = 0, 0
+    best_score = -1.0
+
+    def _eval_shift(dx: int, dy: int) -> float:
+        sx = ref_xs + dx
+        sy = ref_ys + dy
+        valid = (sx >= 0) & (sx < W) & (sy >= 0) & (sy < H)
+        if not np.any(valid):
+            return -1.0
+        return float(np.dot(frame[sy[valid], sx[valid]], ref_weights[valid]))
+
+    # Coarse search (step 2)
+    for dy in range(-max_shift, max_shift + 1, 2):
+        for dx in range(-max_shift, max_shift + 1, 2):
+            score = _eval_shift(dx, dy)
+            if score > best_score:
+                best_score = score
+                best_dx, best_dy = dx, dy
+
+    # Fine search around best coarse shift
+    cx, cy = best_dx, best_dy
+    for dy in range(max(-max_shift, cy - 2), min(max_shift, cy + 2) + 1):
+        for dx in range(max(-max_shift, cx - 2), min(max_shift, cx + 2) + 1):
+            score = _eval_shift(dx, dy)
+            if score > best_score:
+                best_score = score
+                best_dx, best_dy = dx, dy
+
+    return (best_dx, best_dy)
+
+
+def _sample_shifted_smooth(frame: np.ndarray, ys: np.ndarray, xs: np.ndarray, dx: int, dy: int) -> np.ndarray:
+    """Sample `frame` at (ys + dy, xs + dx) with a mild 5-point cross smoothing kernel."""
+    H, W = frame.shape
+    sy = np.clip(ys + dy, 0, H - 1)
+    sx = np.clip(xs + dx, 0, W - 1)
+    sy_m = np.clip(sy - 1, 0, H - 1)
+    sy_p = np.clip(sy + 1, 0, H - 1)
+    sx_m = np.clip(sx - 1, 0, W - 1)
+    sx_p = np.clip(sx + 1, 0, W - 1)
+    return (
+        4.0 * frame[sy, sx] + frame[sy_m, sx] + frame[sy_p, sx] + frame[sy, sx_m] + frame[sy, sx_p]
+    ) * 0.125
+
+
 def decode_frames(
     off_frame: np.ndarray,
     on_frame: np.ndarray,
@@ -76,12 +137,16 @@ def decode_frames(
     bit_lo_frames: Sequence[np.ndarray],
     total_leds: int,
     *,
-    min_on_diff: float = 25.0,
-    min_bit_diff: float = 10.0,
+    min_on_diff: float = 18.0,
+    min_bit_diff: float = 6.0,
     min_pixels: int = 1,
     max_cluster_std: float = 20.0,
+    max_shift: int = 10,
 ) -> Dict[int, Tuple[float, float]]:
     """Decode per-LED 2D pixel centroids from complementary binary grayscale frames.
+
+    Automatically compensates for small handheld camera drift (`max_shift` px)
+    across frames by aligning each bit frame to the `on - off` LED constellation.
 
     Args:
         off_frame: 2D array (H, W) with all LEDs off.
@@ -93,6 +158,7 @@ def decode_frames(
         min_bit_diff: Minimum |hi - lo| intensity difference per bit for confidence.
         min_pixels: Minimum decoded pixels required to accept an LED detection.
         max_cluster_std: Maximum spatial std-dev (pixels) for a single LED's pixels.
+        max_shift: Maximum per-frame translation (pixels) for handheld stabilization.
 
     Returns:
         Dict mapping `led_id -> (px, py)` in pixel coordinates (origin top-left).
@@ -111,12 +177,28 @@ def decode_frames(
         return {}
 
     weights = diff[ys, xs]
+
+    # Pick up to 300 brightest active pixels as anchors for per-frame shift alignment
+    if weights.size > 300:
+        top_idx = np.argpartition(weights, -300)[-300:]
+    else:
+        top_idx = np.arange(weights.size)
+    ref_xs = xs[top_idx]
+    ref_ys = ys[top_idx]
+    ref_w = weights[top_idx]
+
     valid = np.ones(ys.size, dtype=bool)
     code_bits = np.zeros((n_bits, ys.size), dtype=np.uint8)
 
     for b in range(n_bits):
-        hi_v = np.asarray(bit_hi_frames[b], dtype=np.float32)[ys, xs]
-        lo_v = np.asarray(bit_lo_frames[b], dtype=np.float32)[ys, xs]
+        hi_f = np.asarray(bit_hi_frames[b], dtype=np.float32)
+        lo_f = np.asarray(bit_lo_frames[b], dtype=np.float32)
+
+        dx_hi, dy_hi = _estimate_frame_shift(hi_f - off_f, ref_xs, ref_ys, ref_w, max_shift=max_shift)
+        dx_lo, dy_lo = _estimate_frame_shift(lo_f - off_f, ref_xs, ref_ys, ref_w, max_shift=max_shift)
+
+        hi_v = _sample_shifted_smooth(hi_f, ys, xs, dx_hi, dy_hi)
+        lo_v = _sample_shifted_smooth(lo_f, ys, xs, dx_lo, dy_lo)
         delta = hi_v - lo_v
         valid &= np.abs(delta) >= min_bit_diff
         code_bits[b] = (delta > 0).astype(np.uint8)

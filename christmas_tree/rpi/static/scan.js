@@ -1,8 +1,9 @@
 window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved }) {
     const MAX_CAPTURE_DIM = 640;
-    const MIN_ON_DIFF = 25;
-    const MIN_BIT_DIFF = 10;
+    const MIN_ON_DIFF = 18;
+    const MIN_BIT_DIFF = 6;
     const MAX_CLUSTER_STD = 20;
+    const MAX_SHAKE_SHIFT = 10;
 
     const video = document.getElementById("scan-video");
     const overlayCanvas = document.getElementById("scan-overlay");
@@ -153,8 +154,114 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
         return { luma, imgData };
     }
 
+    function estimateFrameShift(frameLuma, offLuma, refXs, refYs, refWs, capW, capH) {
+        const nRef = refXs.length;
+        if (nRef === 0) return [0, 0];
+
+        let bestDx = 0;
+        let bestDy = 0;
+        let bestScore = -1;
+
+        function evalShift(dx, dy) {
+            let score = 0;
+            for (let i = 0; i < nRef; i++) {
+                const sx = refXs[i] + dx;
+                const sy = refYs[i] + dy;
+                if (sx >= 0 && sx < capW && sy >= 0 && sy < capH) {
+                    const idx = sy * capW + sx;
+                    const v = frameLuma[idx] - offLuma[idx];
+                    if (v > 0) score += v * refWs[i];
+                }
+            }
+            return score;
+        }
+
+        for (let dy = -MAX_SHAKE_SHIFT; dy <= MAX_SHAKE_SHIFT; dy += 2) {
+            for (let dx = -MAX_SHAKE_SHIFT; dx <= MAX_SHAKE_SHIFT; dx += 2) {
+                const s = evalShift(dx, dy);
+                if (s > bestScore) {
+                    bestScore = s;
+                    bestDx = dx;
+                    bestDy = dy;
+                }
+            }
+        }
+
+        const cx = bestDx;
+        const cy = bestDy;
+        const yMin = Math.max(-MAX_SHAKE_SHIFT, cy - 2);
+        const yMax = Math.min(MAX_SHAKE_SHIFT, cy + 2);
+        const xMin = Math.max(-MAX_SHAKE_SHIFT, cx - 2);
+        const xMax = Math.min(MAX_SHAKE_SHIFT, cx + 2);
+
+        for (let dy = yMin; dy <= yMax; dy++) {
+            for (let dx = xMin; dx <= xMax; dx++) {
+                const s = evalShift(dx, dy);
+                if (s > bestScore) {
+                    bestScore = s;
+                    bestDx = dx;
+                    bestDy = dy;
+                }
+            }
+        }
+
+        return [bestDx, bestDy];
+    }
+
+    function sampleSmooth(luma, x, y, capW, capH) {
+        const cx = x < 0 ? 0 : x >= capW ? capW - 1 : x;
+        const cy = y < 0 ? 0 : y >= capH ? capH - 1 : y;
+        const xm = cx > 0 ? cx - 1 : 0;
+        const xp = cx + 1 < capW ? cx + 1 : capW - 1;
+        const ym = cy > 0 ? cy - 1 : 0;
+        const yp = cy + 1 < capH ? cy + 1 : capH - 1;
+        const row = cy * capW;
+        return (
+            4 * luma[row + cx] +
+            luma[ym * capW + cx] +
+            luma[yp * capW + cx] +
+            luma[row + xm] +
+            luma[row + xp]
+        ) * 0.125;
+    }
+
     function decodeCapturedFrames(offLuma, onLuma, bitHi, bitLo, capW, capH, totalLeds, idBits) {
         const nBits = idBits + 1;
+
+        // Collect active pixels and pick brightest anchors for handheld shake alignment
+        const anchors = [];
+        for (let y = 0; y < capH; y++) {
+            const rowOff = y * capW;
+            for (let x = 0; x < capW; x++) {
+                const diff = onLuma[rowOff + x] - offLuma[rowOff + x];
+                if (diff >= MIN_ON_DIFF) {
+                    anchors.push([diff, x, y]);
+                }
+            }
+        }
+
+        if (anchors.length === 0) return [];
+
+        // Top 300 brightest pixels as alignment constellation
+        anchors.sort((a, b) => b[0] - a[0]);
+        const nRef = Math.min(300, anchors.length);
+        const refXs = new Int32Array(nRef);
+        const refYs = new Int32Array(nRef);
+        const refWs = new Float32Array(nRef);
+        for (let i = 0; i < nRef; i++) {
+            refWs[i] = anchors[i][0];
+            refXs[i] = anchors[i][1];
+            refYs[i] = anchors[i][2];
+        }
+
+        // Align every bit frame to compensate for handheld camera drift
+        const hiShifts = new Array(nBits);
+        const loShifts = new Array(nBits);
+        for (let b = 0; b < nBits; b++) {
+            hiShifts[b] = estimateFrameShift(bitHi[b], offLuma, refXs, refYs, refWs, capW, capH);
+            loShifts[b] = estimateFrameShift(bitLo[b], offLuma, refXs, refYs, refWs, capW, capH);
+        }
+
         const sumX = new Float64Array(totalLeds);
         const sumY = new Float64Array(totalLeds);
         const sumX2 = new Float64Array(totalLeds);
@@ -162,43 +269,44 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
         const sumW = new Float64Array(totalLeds);
         const counts = new Int32Array(totalLeds);
 
-        for (let y = 0; y < capH; y++) {
-            const rowOff = y * capW;
-            for (let x = 0; x < capW; x++) {
-                const idx = rowOff + x;
-                const diff = onLuma[idx] - offLuma[idx];
-                if (diff < MIN_ON_DIFF) continue;
+        for (let i = 0; i < anchors.length; i++) {
+            const diff = anchors[i][0];
+            const x = anchors[i][1];
+            const y = anchors[i][2];
 
-                let ledId = 0;
-                let parityBit = 0;
-                let valid = true;
+            let ledId = 0;
+            let parityBit = 0;
+            let valid = true;
 
-                for (let b = 0; b < nBits; b++) {
-                    const delta = bitHi[b][idx] - bitLo[b][idx];
-                    if (delta >= MIN_BIT_DIFF) {
-                        if (b < idBits) {
-                            ledId |= 1 << b;
-                        } else {
-                            parityBit = 1;
-                        }
-                    } else if (delta <= -MIN_BIT_DIFF) {
-                        // bit is 0
+            for (let b = 0; b < nBits; b++) {
+                const [dxHi, dyHi] = hiShifts[b];
+                const [dxLo, dyLo] = loShifts[b];
+                const hiVal = sampleSmooth(bitHi[b], x + dxHi, y + dyHi, capW, capH);
+                const loVal = sampleSmooth(bitLo[b], x + dxLo, y + dyLo, capW, capH);
+                const delta = hiVal - loVal;
+                if (delta >= MIN_BIT_DIFF) {
+                    if (b < idBits) {
+                        ledId |= 1 << b;
                     } else {
-                        valid = false;
-                        break;
+                        parityBit = 1;
                     }
+                } else if (delta <= -MIN_BIT_DIFF) {
+                    // bit is 0
+                } else {
+                    valid = false;
+                    break;
                 }
-
-                if (!valid || ledId >= totalLeds) continue;
-                if ((popcount(ledId) & 1) !== parityBit) continue;
-
-                sumX[ledId] += x * diff;
-                sumY[ledId] += y * diff;
-                sumX2[ledId] += x * x * diff;
-                sumY2[ledId] += y * y * diff;
-                sumW[ledId] += diff;
-                counts[ledId] += 1;
             }
+
+            if (!valid || ledId >= totalLeds) continue;
+            if ((popcount(ledId) & 1) !== parityBit) continue;
+
+            sumX[ledId] += x * diff;
+            sumY[ledId] += y * diff;
+            sumX2[ledId] += x * x * diff;
+            sumY2[ledId] += y * y * diff;
+            sumW[ledId] += diff;
+            counts[ledId] += 1;
         }
 
         const points = [];
@@ -260,9 +368,9 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
 
         const totalLeds = config ? config.total_leds : 500;
         if (savedViews.length === 0) {
-            coverageText.textContent = "Take 3–5 scans from different sides of the tree";
+            coverageText.textContent = "Scan from a few different angles around the tree";
         } else if (savedViews.length === 1) {
-            coverageText.textContent = `1 view (${savedViews[0].points.length} / ${totalLeds} LEDs) — scan 2+ more sides for 3D`;
+            coverageText.textContent = `1 view kept (${savedViews[0].points.length} LEDs) — scan from more angles for 3D`;
         } else {
             const seenCounts = new Map();
             for (const v of savedViews) {
@@ -366,7 +474,21 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
 
             drawDetectionOverlay(onImgData, points, capW, capH);
             pendingView = { width: capW, height: capH, points };
-            setBanner(`Detected ${points.length} / ${cfg.total_leds} LEDs — Keep or Retake`);
+
+            if (savedViews.length === 0) {
+                setBanner(`Detected ${points.length} LEDs — Keep or Retake`);
+            } else {
+                const seenBefore = new Set();
+                for (const v of savedViews) {
+                    for (const [id] of v.points) seenBefore.add(id);
+                }
+                let sharedCount = 0;
+                for (const [id] of points) {
+                    if (seenBefore.has(id)) sharedCount++;
+                }
+                const newCount = points.length - sharedCount;
+                setBanner(`Detected ${points.length} LEDs (${newCount} new · ${sharedCount} shared) — Keep or Retake`);
+            }
             setReviewMode(true);
         } catch (err) {
             clearOverlay();
