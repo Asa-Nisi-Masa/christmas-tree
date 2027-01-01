@@ -79,5 +79,8 @@ def kill_child_processes():
     process = psutil.Process()
     children = process.children(recursive=True)
     for child in children:
-        os.kill(child.pid, signal.SIGKILL)
+        try:
+            os.kill(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         time.sleep(0.1)

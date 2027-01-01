@@ -1,4 +1,3 @@
-import sys
 from pathlib import Path
 
 import board
@@ -12,7 +11,7 @@ from christmas_tree.common.settings import (
     PIXEL_BRIGHTNESS,
     TOTAL_LEDS,
 )
-from christmas_tree.common.utils import load_coordinates
+from christmas_tree.common.utils import kill_child_processes, load_coordinates
 from christmas_tree.rpi.light_show import LightShow
 
 pixels = neopixel.NeoPixel(
@@ -26,6 +25,8 @@ pixels = neopixel.NeoPixel(
 pixels.fill((0, 0, 0))
 pixels.show()
 
+coords = {}
+light_show = None
 if not Path(PATH_SAVE).exists():
     print(f"Couldn't find {PATH_SAVE} - server will be started for the initial coordinate capturing")
 else:
@@ -45,12 +46,66 @@ def ping():
     return "pong"
 
 
+@app.route("/status")
+def status():
+    if light_show is None:
+        return jsonify(
+            {
+                "selected_effects": [],
+                "current_effect": None,
+                "drawing": False,
+                "ready": False,
+            }
+        )
+
+    return jsonify({**light_show.get_status(), "ready": True})
+
+
+@app.route("/coords")
+def get_coords():
+    if light_show is None:
+        return jsonify({"error": f"{PATH_SAVE} not found"}), 503
+
+    return jsonify({"coords": [[i, x, y, z] for i, (x, y, z) in coords.items()]})
+
+
+@app.route("/draw", methods=["POST"])
+def draw():
+    if light_show is None:
+        return jsonify({"error": f"{PATH_SAVE} not found"}), 503
+
+    payload = request.get_json(silent=True) or {}
+
+    if payload.get("clear"):
+        light_show.stop(clear_pixels=True)
+        return "", 204
+
+    updates = payload.get("pixels")
+    if not isinstance(updates, list):
+        return jsonify({"error": "pixels must be a list of [id, r, g, b]"}), 400
+
+    light_show.draw_pixels(updates)
+    return "", 204
+
+
 @app.route("/process", methods=["POST"])
 def process_data():
-    selected_effects = request.json.get("selected_effects", [])
+    if light_show is None:
+        return jsonify({"error": f"{PATH_SAVE} not found"}), 503
+
+    payload = request.get_json(silent=True) or {}
+    selected_effects = payload.get("selected_effects", [])
+    if not isinstance(selected_effects, list):
+        return jsonify({"error": "selected_effects must be a list"}), 400
+
+    valid_names = set(effect_registry.get_display_names())
+    unknown = [name for name in selected_effects if name not in valid_names]
+    if unknown:
+        return jsonify({"error": f"Unknown effect(s): {', '.join(unknown)}"}), 400
+
     light_show.show_effects(selected_effects)
 
-    return jsonify({"message": "Received!"})
+    return jsonify({"message": "Received!", **light_show.get_status()})
 
 
 @app.route("/fire/<int:led_id>", methods=["POST", "DELETE"])
@@ -89,5 +144,6 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         pass
     finally:
+        kill_child_processes()
         pixels.fill((0, 0, 0))
         pixels.show()
