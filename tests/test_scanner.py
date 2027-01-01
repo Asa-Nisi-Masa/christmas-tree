@@ -117,29 +117,58 @@ def _make_synthetic_cone_tree(n_leds: int = 500, seed: int = 123) -> Dict[int, n
 
 
 def test_encoding_bit_counts_and_uniqueness():
-    assert num_id_bits(500) == 9
-    assert num_code_bits(500) == 10
+    from christmas_tree.common.scanner import encode_codeword, hamming_data_columns, hamming_parity_bits
 
-    # Default sequence is monochrome white, ON-first and OFF-last
-    seq_mono = get_scan_sequence(500)
-    assert len(seq_mono) == 22
+    assert num_id_bits(500) == 9
+    assert hamming_parity_bits(9) == 4
+    assert num_code_bits(500) == 14
+
+    # Default sequence is zero-blue RG 2-bit (16 frames for 500 LEDs)
+    seq_rg = get_scan_sequence(500)
+    assert len(seq_rg) == 16
+    assert seq_rg[0] == {"kind": "on"}
+    assert seq_rg[1] == {"kind": "rg_bit", "group": 0, "bits": [0, 1], "value": 1}
+    assert seq_rg[-1] == {"kind": "off"}
+
+    seq_mono = get_scan_sequence(500, mode="mono")
+    assert len(seq_mono) == 30
     assert seq_mono[0] == {"kind": "on"}
     assert seq_mono[-1] == {"kind": "off"}
 
     seq_rgb = get_scan_sequence(500, rgb=True)
-    assert len(seq_rgb) == 10
+    assert len(seq_rgb) == 12
     assert seq_rgb[0] == {"kind": "on"}
     assert seq_rgb[1] == {"kind": "rgb_bit", "group": 0, "bits": [0, 1, 2], "value": 1}
     assert seq_rgb[-1] == {"kind": "off"}
 
     id_bits = num_id_bits(500)
     n_bits = num_code_bits(500)
+    cols = hamming_data_columns(id_bits)
     codes = set()
+    code_ints = []
     for i in range(500):
         code = tuple(led_bit(i, b, id_bits) for b in range(n_bits))
         codes.add(code)
-        assert sum(code[:id_bits]) % 2 == code[id_bits]
+        c_int = encode_codeword(i, id_bits)
+        code_ints.append(c_int)
+        # Overall parity must be even
+        assert sum(code) % 2 == 0
+        # Hamming syndrome must be zero
+        syn = 0
+        for b, col in enumerate(cols):
+            if code[b]:
+                syn ^= col
+        for p in range(hamming_parity_bits(id_bits)):
+            if code[id_bits + p]:
+                syn ^= 1 << p
+        assert syn == 0
     assert len(codes) == 500
+
+    # Bitwise complement ~code must NEVER be a valid codeword (immune to HP ringing ghosts!)
+    code_int_set = set(code_ints)
+    full_mask = (1 << n_bits) - 1
+    for c_int in code_ints[:50]:
+        assert (c_int ^ full_mask) not in code_int_set
 
     # Complementary masks are exact opposites and roughly balanced
     for b in range(n_bits):
@@ -327,6 +356,63 @@ def test_decode_rgb_frames_with_shake_and_channel_crosstalk():
         dx, dy = detected[lid]
         assert abs(dx - tx) < 0.5
         assert abs(dy - ty) < 0.5
+
+
+def test_decode_rg_frames_with_large_handheld_drift_and_roll():
+    from christmas_tree.common.scanner import decode_rg_frames, get_rg_pattern_colors
+
+    total_leds = 64
+    H, W = 240, 320
+    rng = np.random.default_rng(43)
+    n_bits = num_code_bits(total_leds)
+    n_groups = (n_bits + 1) // 2
+
+    true_pos = {}
+    for idx in range(42):
+        row, col = divmod(idx, 7)
+        true_pos[idx] = (50.0 + col * 32.0 + rng.uniform(-4, 4), 40.0 + row * 28.0 + rng.uniform(-4, 4))
+
+    yy, xx = np.mgrid[0:H, 0:W]
+    mid_x, mid_y = W * 0.5, H * 0.5
+    ambient = np.stack([30.0 + 10.0 * (xx / W), 25.0 + 8.0 * (yy / H), np.full((H, W), 15.0)], axis=-1)
+
+    def render_rg(colors_per_led, dx, dy, angle_deg, scale):
+        rad = np.deg2rad(angle_deg)
+        c, s = np.cos(rad) * scale, np.sin(rad) * scale
+        img = ambient + rng.normal(0.0, 0.8, size=(H, W, 3))
+        for lid, (x0, y0) in true_pos.items():
+            col = colors_per_led[lid]
+            if col[0] == 0 and col[1] == 0:
+                continue
+            wx = c * (x0 - mid_x) - s * (y0 - mid_y) + mid_x + dx
+            wy = s * (x0 - mid_x) + c * (y0 - mid_y) + mid_y + dy
+            blob = np.exp(-((xx - wx) ** 2 + (yy - wy) ** 2) / (2.0 * 1.4**2))
+            img[..., 0] += blob * col[0]
+            img[..., 1] += blob * col[1]
+        return np.clip(img, 0, 255)
+
+    off_rgb = np.clip(ambient + rng.normal(0.0, 0.8, size=(H, W, 3)), 0, 255)
+    on_rgb = render_rg([(180, 130, 0)] * total_leds, 0.0, 0.0, 0.0, 1.0)
+    rg_hi, rg_lo = [], []
+    total_steps = 2 * n_groups
+    step = 0
+    for g in range(n_groups):
+        bits = list(range(g * 2, min(g * 2 + 2, n_bits)))
+        hi_cols = get_rg_pattern_colors(total_leds, bits, 1, 180)
+        lo_cols = get_rg_pattern_colors(total_leds, bits, 0, 180)
+        step += 1
+        t1 = step / total_steps
+        rg_hi.append(render_rg(hi_cols, 38.0 * t1, -22.0 * t1, 3.5 * t1, 1.0 + 0.025 * t1))
+        step += 1
+        t2 = step / total_steps
+        rg_lo.append(render_rg(lo_cols, 38.0 * t2, -22.0 * t2, 3.5 * t2, 1.0 + 0.025 * t2))
+
+    detected = decode_rg_frames(off_rgb, on_rgb, rg_hi, rg_lo, total_leds)
+    assert len(detected) == 42
+    for lid, (tx, ty) in true_pos.items():
+        dx, dy = detected[lid]
+        assert abs(dx - tx) < 0.6
+        assert abs(dy - ty) < 0.6
 
 
 # ---------------------------------------------------------------------------

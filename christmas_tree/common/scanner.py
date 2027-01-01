@@ -19,11 +19,8 @@ import numpy as np
 
 
 # ---------------------------------------------------------------------------
-# 1. Complementary Binary + Parity Encoding & Decoding
+# 1. Extended Hamming Complementary Binary Encoding & Decoding
 # ---------------------------------------------------------------------------
-
-
-NUM_CHECK_BITS = 1
 
 
 def num_id_bits(total_leds: int) -> int:
@@ -33,21 +30,57 @@ def num_id_bits(total_leds: int) -> int:
     return (total_leds - 1).bit_length()
 
 
+def hamming_parity_bits(id_bits: int) -> int:
+    """Smallest r such that a shortened Hamming code can protect `id_bits` data bits."""
+    r = 2
+    while (1 << r) - r - 1 < id_bits:
+        r += 1
+    return r
+
+
+def hamming_data_columns(id_bits: int) -> List[int]:
+    """Return the `id_bits` non-power-of-two syndrome columns (>= 3) for Extended Hamming."""
+    cols: List[int] = []
+    c = 3
+    while len(cols) < id_bits:
+        if c & (c - 1):  # skip powers of 2 (reserved for parity bits)
+            cols.append(c)
+        c += 1
+    return cols
+
+
 def num_code_bits(total_leds: int) -> int:
-    """Total code bits: ID bits + 1 even-parity check bit."""
-    return num_id_bits(total_leds) + NUM_CHECK_BITS
+    """Total code bits: ID bits + Hamming parity bits + 1 overall parity bit (d_min = 4).
+
+    For 500 LEDs (`id_bits=9`), this is a (14, 9) Extended Hamming code (14 bits),
+    providing 16x lower false-positive rate than 1-bit parity and rejecting
+    bitwise-complement ringing ghosts.
+    """
+    id_bits = num_id_bits(total_leds)
+    return id_bits + hamming_parity_bits(id_bits) + 1
+
+
+def encode_codeword(led_id: int, id_bits: int) -> int:
+    """Return the full Extended Hamming codeword integer for `led_id`."""
+    r = hamming_parity_bits(id_bits)
+    cols = hamming_data_columns(id_bits)
+    code = led_id & ((1 << id_bits) - 1)
+    syn = 0
+    for b in range(id_bits):
+        if (code >> b) & 1:
+            syn ^= cols[b]
+    code |= (syn & ((1 << r) - 1)) << id_bits
+    p_all = code.bit_count() & 1
+    code |= p_all << (id_bits + r)
+    return code
 
 
 def led_bit(led_id: int, bit_index: int, id_bits: int) -> int:
-    """Return bit `bit_index` (0 or 1) for `led_id`.
-
-    Indices `0 .. id_bits - 1` are binary ID bits; index `id_bits` is even parity.
-    """
-    if bit_index < id_bits:
-        return (led_id >> bit_index) & 1
-    if bit_index == id_bits:
-        return led_id.bit_count() & 1
-    raise ValueError(f"bit_index {bit_index} out of range for id_bits={id_bits}")
+    """Return bit `bit_index` (0 or 1) of the Extended Hamming codeword for `led_id`."""
+    total_bits = id_bits + hamming_parity_bits(id_bits) + 1
+    if not (0 <= bit_index < total_bits):
+        raise ValueError(f"bit_index {bit_index} out of range for id_bits={id_bits}")
+    return (encode_codeword(led_id, id_bits) >> bit_index) & 1
 
 
 def get_pattern_mask(total_leds: int, bit_index: int, value: int) -> List[bool]:
@@ -58,21 +91,27 @@ def get_pattern_mask(total_leds: int, bit_index: int, value: int) -> List[bool]:
     return [led_bit(i, bit_index, id_bits) == value for i in range(total_leds)]
 
 
-def get_scan_sequence(total_leds: int, *, rgb: bool = False) -> List[Dict]:
+def get_scan_sequence(total_leds: int, *, mode: str = "rg", rgb: Optional[bool] = None) -> List[Dict]:
     """Return the ordered list of flash patterns for a single camera view.
 
-    Ordering is `on` -> complementary bit pairs -> `off`:
-    - Starting with `on` (after a brief warm-up on the client) lets smartphone
-      auto-exposure step down onto the lit tree before frame 0 is grabbed,
-      reducing bloom/washout and absorbing thumb-tap shake.
-    - Placing `off` last avoids dark-room ISO boost right before bit 0.
-    - `rgb=False` (default) uses monochrome white flashes for maximum SNR and
-      zero color crosstalk through green pine needles (22 frames for 500 LEDs).
-    - `rgb=True` packs up to 3 bits per frame into R, G, B (10 frames for 500 LEDs).
+    Modes:
+    - `"rg"` (default): packs 2 bits per frame into Red + Green with Blue=0
+      (16 frames for 500 LEDs). Eliminates blue diffuse fog, Green->Blue Bayer
+      crosstalk, and 5V strip voltage drop while staying fast for handheld use.
+    - `"mono"`: Warm Red-Green monochrome flashes (30 frames for 500 LEDs) for
+      maximum per-bit SNR on static/stand scans.
+    - `"rgb"`: legacy 3-bit-per-frame R, G, B packing.
     """
+    if rgb is not None:
+        mode = "rgb" if rgb else "mono"
     n_bits = num_code_bits(total_leds)
     seq: List[Dict] = [{"kind": "on"}]
-    if rgb:
+    if mode == "rg":
+        for group_idx, start in enumerate(range(0, n_bits, 2)):
+            bits = list(range(start, min(start + 2, n_bits)))
+            seq.append({"kind": "rg_bit", "group": group_idx, "bits": bits, "value": 1})
+            seq.append({"kind": "rg_bit", "group": group_idx, "bits": bits, "value": 0})
+    elif mode == "rgb":
         for group_idx, start in enumerate(range(0, n_bits, 3)):
             bits = list(range(start, min(start + 3, n_bits)))
             seq.append({"kind": "rgb_bit", "group": group_idx, "bits": bits, "value": 1})
@@ -83,6 +122,32 @@ def get_scan_sequence(total_leds: int, *, rgb: bool = False) -> List[Dict]:
             seq.append({"kind": "bit", "bit": bit, "value": 0})
     seq.append({"kind": "off"})
     return seq
+
+
+def get_rg_pattern_colors(
+    total_leds: int,
+    bits: Sequence[int],
+    value: int,
+    brightness: int,
+) -> List[Tuple[int, int, int]]:
+    """Return per-LED (r, g, 0) tuples for a zero-blue RG 2-bit complementary frame."""
+    if value not in (0, 1):
+        raise ValueError(f"value must be 0 or 1, got {value}")
+    if not (1 <= len(bits) <= 2):
+        raise ValueError(f"bits must have 1..2 entries, got {len(bits)}")
+    id_bits = num_id_bits(total_leds)
+    r_lvl = max(10, min(255, int(brightness)))
+    g_lvl = max(10, min(255, int(round(r_lvl * 0.72))))
+    b0 = bits[0]
+    b1 = bits[1] if len(bits) > 1 else None
+    return [
+        (
+            r_lvl if led_bit(i, b0, id_bits) == value else 0,
+            g_lvl if (b1 is not None and led_bit(i, b1, id_bits) == value) else 0,
+            0,
+        )
+        for i in range(total_leds)
+    ]
 
 
 def get_rgb_pattern_colors(
@@ -127,7 +192,7 @@ def _box_blur_2d(img: np.ndarray, radius: int = 10) -> np.ndarray:
     return (sums / counts).astype(np.float32)
 
 
-def _highpass_frame(img: np.ndarray, radius: int = 10, bg_weight: float = 0.85) -> np.ndarray:
+def _highpass_frame(img: np.ndarray, radius: int = 10, bg_weight: float = 1.0) -> np.ndarray:
     """Suppress broad diffuse glow / ambient lighting while preserving sharp LED cores."""
     f = np.asarray(img, dtype=np.float32)
     return np.maximum(0.0, f - bg_weight * _box_blur_2d(f, radius=radius))
@@ -194,64 +259,72 @@ def _estimate_affine_transform(
     ref_ys: np.ndarray,
     ref_weights: np.ndarray,
     *,
+    prev_affine: Optional[np.ndarray] = None,
     seed_dx: float = 0.0,
     seed_dy: float = 0.0,
-    search_radius: int = 28,
-    max_shift: int = 85,
+    search_radius: int = 24,
+    max_shift: int = 100,
 ) -> Tuple[np.ndarray, Tuple[float, float]]:
     """Estimate a 2x3 affine transform mapping reference `(x, y)` into `hp_frame`.
 
-    1. Coarse-to-fine translation search around `(seed_dx, seed_dy)` clamped to `max_shift`.
-    2. Local peak matching within +/-5px (then +/-3px) for lit reference anchors.
-    3. 3 iterations of Huber-weighted IRLS 2D affine least-squares (handles drift,
-       wrist roll, pitch/yaw foreshortening, and breathing zoom to sub-pixel precision).
+    Chains the full 2x3 `prev_affine` (preserving accumulated wrist roll and zoom!)
+    before running coarse-to-fine translation search and Huber-weighted IRLS 2D
+    affine least-squares refinement.
     """
     H, W = hp_frame.shape
     if ref_xs.size == 0 or max_shift <= 0:
         return np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64), (0.0, 0.0)
 
+    if prev_affine is not None:
+        base = np.asarray(prev_affine, dtype=np.float64).copy()
+    else:
+        base = np.array(
+            [
+                [1.0, 0.0, float(np.clip(seed_dx, -max_shift, max_shift))],
+                [0.0, 1.0, float(np.clip(seed_dy, -max_shift, max_shift))],
+            ],
+            dtype=np.float64,
+        )
+
     sqrt_w = np.sqrt(np.maximum(ref_weights, 1.0))
-    s_dx = int(np.clip(round(seed_dx), -max_shift, max_shift))
-    s_dy = int(np.clip(round(seed_dy), -max_shift, max_shift))
+    px0 = base[0, 0] * ref_xs + base[0, 1] * ref_ys + base[0, 2]
+    py0 = base[1, 0] * ref_xs + base[1, 1] * ref_ys + base[1, 2]
 
     # Lightly smooth (3x3) for coarse integer shift search so step-2 sampling never misses sharp sub-pixel peaks
     hp_coarse = _box_blur_2d(hp_frame, radius=1)
-    best_dx, best_dy = s_dx, s_dy
+    best_ddx, best_ddy = 0, 0
     best_score = -1.0
 
-    def _eval_shift(dx: int, dy: int) -> float:
-        sx = ref_xs + dx
-        sy = ref_ys + dy
+    def _eval_delta(ddx: int, ddy: int) -> float:
+        sx = np.rint(px0 + ddx).astype(np.int32)
+        sy = np.rint(py0 + ddy).astype(np.int32)
         valid = (sx >= 0) & (sx < W) & (sy >= 0) & (sy < H)
         if not np.any(valid):
             return -1.0
         raw_score = float(np.dot(hp_coarse[sy[valid], sx[valid]], sqrt_w[valid]))
-        dist_sq = float((dx - seed_dx) ** 2 + (dy - seed_dy) ** 2)
+        dist_sq = float(ddx * ddx + ddy * ddy)
         return raw_score / (1.0 + 0.0003 * dist_sq)
 
-    y_lo = max(-max_shift, s_dy - search_radius)
-    y_hi = min(max_shift, s_dy + search_radius)
-    x_lo = max(-max_shift, s_dx - search_radius)
-    x_hi = min(max_shift, s_dx + search_radius)
-
-    for dy in range(y_lo, y_hi + 1, 2):
-        for dx in range(x_lo, x_hi + 1, 2):
-            score = _eval_shift(dx, dy)
+    for ddy in range(-search_radius, search_radius + 1, 2):
+        for ddx in range(-search_radius, search_radius + 1, 2):
+            score = _eval_delta(ddx, ddy)
             if score > best_score:
                 best_score = score
-                best_dx, best_dy = dx, dy
+                best_ddx, best_ddy = ddx, ddy
 
-    cx, cy = best_dx, best_dy
-    for dy in range(max(-max_shift, cy - 2), min(max_shift, cy + 2) + 1):
-        for dx in range(max(-max_shift, cx - 2), min(max_shift, cx + 2) + 1):
-            score = _eval_shift(dx, dy)
+    cx, cy = best_ddx, best_ddy
+    for ddy in range(cy - 2, cy + 3):
+        for ddx in range(cx - 2, cx + 3):
+            score = _eval_delta(ddx, ddy)
             if score > best_score:
                 best_score = score
-                best_dx, best_dy = dx, dy
+                best_ddx, best_ddy = ddx, ddy
 
-    affine = np.array([[1.0, 0.0, float(best_dx)], [0.0, 1.0, float(best_dy)]], dtype=np.float64)
+    affine = base.copy()
+    affine[0, 2] += float(best_ddx)
+    affine[1, 2] += float(best_ddy)
 
-    # Sub-pixel IRLS affine refinement against lit anchor peaks (pass 1 radius 7 captures corner rotation)
+    # Sub-pixel IRLS affine refinement against lit anchor peaks
     for local_r in (7, 3):
         src_pts = []
         dst_pts = []
@@ -301,7 +374,7 @@ def _estimate_affine_transform(
 
         if valid_fit:
             det = cand[0, 0] * cand[1, 1] - cand[0, 1] * cand[1, 0]
-            if 0.88 <= det <= 1.12 and abs(cand[0, 1]) <= 0.22 and abs(cand[1, 0]) <= 0.22:
+            if 0.85 <= det <= 1.18 and abs(cand[0, 1]) <= 0.28 and abs(cand[1, 0]) <= 0.28:
                 affine = cand
 
     mid_x, mid_y = W * 0.5, H * 0.5
@@ -340,39 +413,56 @@ def _sample_affine_smooth(frame: np.ndarray, ys: np.ndarray, xs: np.ndarray, aff
 
 
 def _aggregate_dominant_clusters(
-    deltas: np.ndarray,
+    hi_vals: np.ndarray,
+    lo_vals: np.ndarray,
     ys: np.ndarray,
     xs: np.ndarray,
-    weights: np.ndarray,
     id_bits: int,
     total_leds: int,
     *,
-    min_bit_diff: float,
-    min_pixels: int,
-    cluster_radius: float = 10.0,
+    min_bit_diff: float = 2.0,
+    min_avg_diff: float = 3.0,
+    min_pos_peak: float = 2.0,
+    min_pixels: int = 1,
+    cluster_radius: float = 12.0,
+    min_cluster_ratio: float = 0.45,
 ) -> Dict[int, Tuple[float, float]]:
-    """Decode parity-checked pixels and extract the dominant spatial cluster per LED ID."""
+    """Decode Extended-Hamming-verified pixels with anti-ringing check and dominant cluster extraction."""
+    deltas = hi_vals - lo_vals
     abs_d = np.abs(deltas)
-    med_conf = np.median(abs_d, axis=0)
-    req_diff = np.maximum(min_bit_diff, 0.10 * med_conf)
-    strong = np.all(abs_d >= req_diff[None, :], axis=0)
+    min_d = abs_d.min(axis=0)
+    avg_d = abs_d.mean(axis=0)
+    min_lit = np.maximum(hi_vals, lo_vals).min(axis=0)
+
+    strong = (min_d >= min_bit_diff) & (avg_d >= min_avg_diff) & (min_lit >= min_pos_peak)
     if not np.any(strong):
         return {}
 
-    code_bits = (deltas[:, strong] > 0).astype(np.uint8)
+    code_bits = (deltas[:, strong] > 0).astype(np.int32)
     ys = ys[strong]
     xs = xs[strong]
-    weights = weights[strong]
+    weights = avg_d[strong] * min_d[strong]
+
+    r = hamming_parity_bits(id_bits)
+    cols = hamming_data_columns(id_bits)
+    n_bits = id_bits + r + 1
+
+    # Verify Extended Hamming syndrome == 0 and overall parity == 0
+    syn = np.zeros(code_bits.shape[1], dtype=np.int32)
+    for b, col in enumerate(cols):
+        syn ^= code_bits[b] * col
+    for p_idx in range(r):
+        syn ^= code_bits[id_bits + p_idx] << p_idx
+    p_all = np.sum(code_bits[:n_bits], axis=0) & 1
 
     powers = (1 << np.arange(id_bits, dtype=np.int32))[:, None]
-    led_ids = np.sum(code_bits[:id_bits].astype(np.int32) * powers, axis=0)
-    parity_computed = np.sum(code_bits[:id_bits], axis=0) & 1
-    parity_ok = (parity_computed == code_bits[id_bits]) & (led_ids < total_leds)
+    led_ids = np.sum(code_bits[:id_bits] * powers, axis=0)
+    code_ok = (syn == 0) & (p_all == 0) & (led_ids < total_leds)
 
-    ys = ys[parity_ok]
-    xs = xs[parity_ok]
-    weights = weights[parity_ok]
-    led_ids = led_ids[parity_ok]
+    ys = ys[code_ok]
+    xs = xs[code_ok]
+    weights = weights[code_ok]
+    led_ids = led_ids[code_ok]
 
     rad_sq = cluster_radius * cluster_radius
     detected: Dict[int, Tuple[float, float]] = {}
@@ -388,12 +478,10 @@ def _aggregate_dominant_clusters(
 
         if int(np.sum(in_cluster)) < min_pixels:
             continue
-        if int(np.sum(in_cluster)) == 1 and float(lw[best_k]) < 22.0 and min_pixels <= 1:
-            continue
 
         in_w = float(lw[in_cluster].sum())
         tot_w = float(lw.sum())
-        if in_w < 0.65 * tot_w:
+        if in_w <= 0.0 or in_w < min_cluster_ratio * tot_w:
             continue
 
         cx = float(np.dot(lx[in_cluster], lw[in_cluster]) / in_w)
@@ -403,6 +491,10 @@ def _aggregate_dominant_clusters(
     return detected
 
 
+def _hp_radius_for_shape(height: int, width: int) -> int:
+    return min(15, max(8, int(round(max(height, width) / 64.0))))
+
+
 def decode_frames(
     off_frame: np.ndarray,
     on_frame: np.ndarray,
@@ -410,17 +502,18 @@ def decode_frames(
     bit_lo_frames: Sequence[np.ndarray],
     total_leds: int,
     *,
-    min_on_diff: float = 10.0,
-    min_bit_diff: float = 3.0,
+    min_on_diff: float = 2.0,
+    min_bit_diff: float = 2.0,
     min_pixels: int = 1,
-    max_cluster_std: float = 20.0,
-    max_shift: int = 85,
+    max_cluster_std: float = 24.0,
+    max_shift: int = 100,
 ) -> Dict[int, Tuple[float, float]]:
-    """Decode per-LED 2D pixel centroids from complementary binary grayscale frames.
+    """Decode per-LED 2D centroids from Extended-Hamming monochrome complementary frames.
 
-    Uses integral-image high-pass filtering to suppress diffuse glow, NMS peak
-    anchors + sequential IRLS 2D affine tracking to compensate for large handheld
-    camera drift/rotation/tilt, and dominant-cluster extraction per LED ID.
+    Uses per-frame integral-image high-pass filtering (canceling diffuse wash &
+    regional room bounce), chained full-affine IRLS tracking (handling large
+    handheld drift/roll/zoom without lock loss), anti-ringing positive-peak
+    gating, and dominant-cluster extraction.
     """
     id_bits = num_id_bits(total_leds)
     n_bits = num_code_bits(total_leds)
@@ -428,54 +521,123 @@ def decode_frames(
         raise ValueError(f"Expected {n_bits} bit frame pairs, got {len(bit_hi_frames)} and {len(bit_lo_frames)}")
 
     on_f = np.asarray(on_frame, dtype=np.float32)
-    off_f = np.asarray(off_frame, dtype=np.float32)
-    raw_diff = on_f - off_f
-    hp_diff = _highpass_frame(np.maximum(0.0, raw_diff), radius=10, bg_weight=0.85)
+    H, W = on_f.shape
+    hp_r = _hp_radius_for_shape(H, W)
+    hp_on = _highpass_frame(on_f, radius=hp_r, bg_weight=1.0)
+    hp_on_sm = _box_blur_2d(hp_on, radius=1)
 
-    ys, xs = np.nonzero((raw_diff >= min_on_diff) & (hp_diff >= max(5.0, min_on_diff * 0.55)))
+    ys, xs = np.nonzero(hp_on_sm >= max(2.0, min_on_diff))
     if ys.size == 0:
         return {}
 
-    weights = hp_diff[ys, xs]
-    ref_xs, ref_ys, ref_w = _select_peak_anchors(hp_diff, max(8.0, min_on_diff * 0.7))
+    ref_xs, ref_ys, ref_w = _select_peak_anchors(hp_on, max(8.0, min_on_diff * 2.0))
 
     xs_f = xs.astype(np.float64)
     ys_f = ys.astype(np.float64)
-    deltas = np.empty((n_bits, ys.size), dtype=np.float32)
-    seed_dx, seed_dy = 0.0, 0.0
+    hi_vals = np.empty((n_bits, ys.size), dtype=np.float32)
+    lo_vals = np.empty((n_bits, ys.size), dtype=np.float32)
+    prev_aff: Optional[np.ndarray] = None
 
     for b in range(n_bits):
-        hi_f = np.asarray(bit_hi_frames[b], dtype=np.float32)
-        lo_f = np.asarray(bit_lo_frames[b], dtype=np.float32)
-
-        aff_hi, (seed_dx, seed_dy) = _estimate_affine_transform(
-            _highpass_frame(hi_f, radius=10, bg_weight=0.85),
-            ref_xs,
-            ref_ys,
-            ref_w,
-            seed_dx=seed_dx,
-            seed_dy=seed_dy,
-            max_shift=max_shift,
+        hp_hi = _highpass_frame(np.asarray(bit_hi_frames[b], dtype=np.float32), radius=hp_r, bg_weight=1.0)
+        aff_hi, _ = _estimate_affine_transform(
+            hp_hi, ref_xs, ref_ys, ref_w, prev_affine=prev_aff, max_shift=max_shift
         )
-        aff_lo, (seed_dx, seed_dy) = _estimate_affine_transform(
-            _highpass_frame(lo_f, radius=10, bg_weight=0.85),
-            ref_xs,
-            ref_ys,
-            ref_w,
-            seed_dx=seed_dx,
-            seed_dy=seed_dy,
-            max_shift=max_shift,
-        )
+        prev_aff = aff_hi
 
-        hi_v = _sample_affine_smooth(hi_f, ys_f, xs_f, aff_hi)
-        lo_v = _sample_affine_smooth(lo_f, ys_f, xs_f, aff_lo)
-        deltas[b] = hi_v - lo_v
+        hp_lo = _highpass_frame(np.asarray(bit_lo_frames[b], dtype=np.float32), radius=hp_r, bg_weight=1.0)
+        aff_lo, _ = _estimate_affine_transform(
+            hp_lo, ref_xs, ref_ys, ref_w, prev_affine=prev_aff, max_shift=max_shift
+        )
+        prev_aff = aff_lo
+
+        hi_vals[b] = _sample_affine_smooth(hp_hi, ys_f, xs_f, aff_hi)
+        lo_vals[b] = _sample_affine_smooth(hp_lo, ys_f, xs_f, aff_lo)
 
     return _aggregate_dominant_clusters(
-        deltas,
+        hi_vals,
+        lo_vals,
         ys,
         xs,
-        weights,
+        id_bits,
+        total_leds,
+        min_bit_diff=min_bit_diff,
+        min_pixels=min_pixels,
+        cluster_radius=max(6.0, max_cluster_std * 0.5),
+    )
+
+
+def decode_rg_frames(
+    off_frame: np.ndarray,
+    on_frame: np.ndarray,
+    rg_hi_frames: Sequence[np.ndarray],
+    rg_lo_frames: Sequence[np.ndarray],
+    total_leds: int,
+    *,
+    min_on_diff: float = 2.0,
+    min_bit_diff: float = 2.0,
+    min_pixels: int = 1,
+    max_cluster_std: float = 24.0,
+    max_shift: int = 100,
+) -> Dict[int, Tuple[float, float]]:
+    """Decode per-LED 2D centroids from zero-blue RG 2-bit Extended Hamming frames."""
+    id_bits = num_id_bits(total_leds)
+    n_bits = num_code_bits(total_leds)
+    n_groups = (n_bits + 1) // 2
+    if len(rg_hi_frames) != n_groups or len(rg_lo_frames) != n_groups:
+        raise ValueError(f"Expected {n_groups} RG frame pairs, got {len(rg_hi_frames)} and {len(rg_lo_frames)}")
+
+    on_rgb = np.asarray(on_frame, dtype=np.float32)
+    H, W = on_rgb.shape[:2]
+    hp_r = _hp_radius_for_shape(H, W)
+
+    hp_on_r = _highpass_frame(on_rgb[..., 0], radius=hp_r, bg_weight=1.0)
+    hp_on_g = _highpass_frame(on_rgb[..., 1], radius=hp_r, bg_weight=1.0)
+    hp_on_track = _highpass_frame(np.maximum(on_rgb[..., 0], on_rgb[..., 1]), radius=hp_r, bg_weight=1.0)
+    hp_on_sm = _box_blur_2d(np.maximum(hp_on_r, hp_on_g), radius=1)
+
+    ys, xs = np.nonzero(hp_on_sm >= max(2.0, min_on_diff))
+    if ys.size == 0:
+        return {}
+
+    ref_xs, ref_ys, ref_w = _select_peak_anchors(hp_on_track, max(8.0, min_on_diff * 2.0))
+
+    xs_f = xs.astype(np.float64)
+    ys_f = ys.astype(np.float64)
+    hi_vals = np.empty((n_bits, ys.size), dtype=np.float32)
+    lo_vals = np.empty((n_bits, ys.size), dtype=np.float32)
+    prev_aff: Optional[np.ndarray] = None
+
+    for g in range(n_groups):
+        hi_rgb = np.asarray(rg_hi_frames[g], dtype=np.float32)
+        lo_rgb = np.asarray(rg_lo_frames[g], dtype=np.float32)
+
+        hp_hi_tr = _highpass_frame(np.maximum(hi_rgb[..., 0], hi_rgb[..., 1]), radius=hp_r, bg_weight=1.0)
+        aff_hi, _ = _estimate_affine_transform(
+            hp_hi_tr, ref_xs, ref_ys, ref_w, prev_affine=prev_aff, max_shift=max_shift
+        )
+        prev_aff = aff_hi
+
+        hp_lo_tr = _highpass_frame(np.maximum(lo_rgb[..., 0], lo_rgb[..., 1]), radius=hp_r, bg_weight=1.0)
+        aff_lo, _ = _estimate_affine_transform(
+            hp_lo_tr, ref_xs, ref_ys, ref_w, prev_affine=prev_aff, max_shift=max_shift
+        )
+        prev_aff = aff_lo
+
+        for ch in range(2):
+            bit_idx = g * 2 + ch
+            if bit_idx >= n_bits:
+                break
+            hp_hi_c = _highpass_frame(hi_rgb[..., ch], radius=hp_r, bg_weight=1.0)
+            hp_lo_c = _highpass_frame(lo_rgb[..., ch], radius=hp_r, bg_weight=1.0)
+            hi_vals[bit_idx] = _sample_affine_smooth(hp_hi_c, ys_f, xs_f, aff_hi)
+            lo_vals[bit_idx] = _sample_affine_smooth(hp_lo_c, ys_f, xs_f, aff_lo)
+
+    return _aggregate_dominant_clusters(
+        hi_vals,
+        lo_vals,
+        ys,
+        xs,
         id_bits,
         total_leds,
         min_bit_diff=min_bit_diff,
@@ -491,11 +653,11 @@ def decode_rgb_frames(
     rgb_lo_frames: Sequence[np.ndarray],
     total_leds: int,
     *,
-    min_on_diff: float = 10.0,
-    min_bit_diff: float = 3.0,
+    min_on_diff: float = 2.0,
+    min_bit_diff: float = 2.0,
     min_pixels: int = 1,
-    max_cluster_std: float = 20.0,
-    max_shift: int = 85,
+    max_cluster_std: float = 24.0,
+    max_shift: int = 100,
 ) -> Dict[int, Tuple[float, float]]:
     """Decode per-LED 2D centroids from RGB 3-bit-per-frame complementary images."""
     id_bits = num_id_bits(total_leds)
@@ -504,61 +666,61 @@ def decode_rgb_frames(
     if len(rgb_hi_frames) != n_groups or len(rgb_lo_frames) != n_groups:
         raise ValueError(f"Expected {n_groups} RGB frame pairs, got {len(rgb_hi_frames)} and {len(rgb_lo_frames)}")
 
-    def _to_align_intensity(rgb: np.ndarray) -> np.ndarray:
-        return np.max(np.asarray(rgb, dtype=np.float32), axis=-1)
+    on_rgb = np.asarray(on_frame, dtype=np.float32)
+    H, W = on_rgb.shape[:2]
+    hp_r = _hp_radius_for_shape(H, W)
 
-    off_luma = _to_align_intensity(off_frame)
-    on_luma = _to_align_intensity(on_frame)
-    raw_diff = on_luma - off_luma
-    hp_diff = _highpass_frame(np.maximum(0.0, raw_diff), radius=10, bg_weight=0.85)
+    hp_on_track = _highpass_frame(np.max(on_rgb, axis=-1), radius=hp_r, bg_weight=1.0)
+    hp_on_sm = _box_blur_2d(hp_on_track, radius=1)
 
-    ys, xs = np.nonzero((raw_diff >= min_on_diff) & (hp_diff >= max(5.0, min_on_diff * 0.55)))
+    ys, xs = np.nonzero(hp_on_sm >= max(2.0, min_on_diff))
     if ys.size == 0:
         return {}
 
-    weights = hp_diff[ys, xs]
-    ref_xs, ref_ys, ref_w = _select_peak_anchors(hp_diff, max(8.0, min_on_diff * 0.7))
+    ref_xs, ref_ys, ref_w = _select_peak_anchors(hp_on_track, max(8.0, min_on_diff * 2.0))
 
     xs_f = xs.astype(np.float64)
     ys_f = ys.astype(np.float64)
-    deltas = np.empty((n_bits, ys.size), dtype=np.float32)
-    seed_dx, seed_dy = 0.0, 0.0
+    hi_vals = np.empty((n_bits, ys.size), dtype=np.float32)
+    lo_vals = np.empty((n_bits, ys.size), dtype=np.float32)
+    prev_aff: Optional[np.ndarray] = None
 
     for g in range(n_groups):
         hi_rgb = np.asarray(rgb_hi_frames[g], dtype=np.float32)
         lo_rgb = np.asarray(rgb_lo_frames[g], dtype=np.float32)
-        aff_hi, (seed_dx, seed_dy) = _estimate_affine_transform(
-            _highpass_frame(_to_align_intensity(hi_rgb), radius=10, bg_weight=0.85),
+        aff_hi, _ = _estimate_affine_transform(
+            _highpass_frame(np.max(hi_rgb, axis=-1), radius=hp_r, bg_weight=1.0),
             ref_xs,
             ref_ys,
             ref_w,
-            seed_dx=seed_dx,
-            seed_dy=seed_dy,
+            prev_affine=prev_aff,
             max_shift=max_shift,
         )
-        aff_lo, (seed_dx, seed_dy) = _estimate_affine_transform(
-            _highpass_frame(_to_align_intensity(lo_rgb), radius=10, bg_weight=0.85),
+        prev_aff = aff_hi
+        aff_lo, _ = _estimate_affine_transform(
+            _highpass_frame(np.max(lo_rgb, axis=-1), radius=hp_r, bg_weight=1.0),
             ref_xs,
             ref_ys,
             ref_w,
-            seed_dx=seed_dx,
-            seed_dy=seed_dy,
+            prev_affine=prev_aff,
             max_shift=max_shift,
         )
+        prev_aff = aff_lo
 
         for ch in range(3):
             bit_idx = g * 3 + ch
             if bit_idx >= n_bits:
                 break
-            hi_v = _sample_affine_smooth(hi_rgb[..., ch], ys_f, xs_f, aff_hi)
-            lo_v = _sample_affine_smooth(lo_rgb[..., ch], ys_f, xs_f, aff_lo)
-            deltas[bit_idx] = hi_v - lo_v
+            hp_hi_c = _highpass_frame(hi_rgb[..., ch], radius=hp_r, bg_weight=1.0)
+            hp_lo_c = _highpass_frame(lo_rgb[..., ch], radius=hp_r, bg_weight=1.0)
+            hi_vals[bit_idx] = _sample_affine_smooth(hp_hi_c, ys_f, xs_f, aff_hi)
+            lo_vals[bit_idx] = _sample_affine_smooth(hp_lo_c, ys_f, xs_f, aff_lo)
 
     return _aggregate_dominant_clusters(
-        deltas,
+        hi_vals,
+        lo_vals,
         ys,
         xs,
-        weights,
         id_bits,
         total_leds,
         min_bit_diff=min_bit_diff,

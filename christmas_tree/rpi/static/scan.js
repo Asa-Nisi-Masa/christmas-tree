@@ -1,11 +1,14 @@
 window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved }) {
-    const MAX_CAPTURE_DIM = 768;
-    const MIN_ON_DIFF = 10;
-    const MIN_BIT_DIFF = 3.0;
-    const CLUSTER_RADIUS = 10;
-    const MAX_SHAKE_SHIFT = 85;
-    const SEARCH_STEP_RADIUS = 28;
-    const ON_WARMUP_MS = 320;
+    const MAX_CAPTURE_DIM = 960;
+    const MIN_ON_HP = 2.0;
+    const MIN_BIT_DIFF = 2.0;
+    const MIN_AVG_DIFF = 3.0;
+    const MIN_POS_PEAK = 2.0;
+    const CLUSTER_RADIUS = 12;
+    const MIN_CLUSTER_RATIO = 0.45;
+    const MIN_CLUSTER_PIXELS = 2;
+    const SEARCH_STEP_RADIUS = 24;
+    const ON_WARMUP_MS = 280;
 
     const video = document.getElementById("scan-video");
     const overlayCanvas = document.getElementById("scan-overlay");
@@ -94,7 +97,7 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
 
     function getSelectedMode() {
         const checked = modeRadios.find((r) => r.checked);
-        return checked ? checked.value : "mono";
+        return checked ? checked.value : "rg";
     }
 
     function setBanner(text) {
@@ -186,7 +189,8 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
         const r = new Uint8Array(n);
         const g = new Uint8Array(n);
         const b = new Uint8Array(n);
-        const luma = new Float32Array(n);
+        const warmRg = new Float32Array(n);
+        const maxRg = new Float32Array(n);
         const maxRgb = new Float32Array(n);
         for (let i = 0, p = 0; i < n; i++, p += 4) {
             const rv = rgba[p];
@@ -195,10 +199,12 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
             r[i] = rv;
             g[i] = gv;
             b[i] = bv;
-            luma[i] = 0.299 * rv + 0.587 * gv + 0.114 * bv;
-            maxRgb[i] = rv >= gv ? (rv >= bv ? rv : bv) : gv >= bv ? gv : bv;
+            warmRg[i] = 0.6 * rv + 0.4 * gv;
+            const mrg = rv >= gv ? rv : gv;
+            maxRg[i] = mrg;
+            maxRgb[i] = mrg >= bv ? mrg : bv;
         }
-        return { channels: [r, g, b], luma, maxRgb, imgData: keepRgba ? imgData : null };
+        return { channels: [r, g, b], warmRg, maxRg, maxRgb, imgData: keepRgba ? imgData : null };
     }
 
     // -----------------------------------------------------------------------
@@ -238,7 +244,7 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
         return out;
     }
 
-    function highpassFrame(img, capW, capH, radius = 10, bgWeight = 0.85) {
+    function highpassFrame(img, capW, capH, radius = 12, bgWeight = 1.0) {
         const blur = boxBlur2D(img, capW, capH, radius);
         const out = new Float32Array(img.length);
         for (let i = 0; i < img.length; i++) {
@@ -332,67 +338,68 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
         return [a[0][3], a[1][3], a[2][3]];
     }
 
-    function estimateAffineTransform(hpFrame, refXs, refYs, refWs, capW, capH, seedDx, seedDy) {
+    function estimateAffineTransform(hpFrame, refXs, refYs, refWs, capW, capH, prevAffine) {
         const nRef = refXs.length;
+        const base = prevAffine ? prevAffine.slice() : [1, 0, 0, 0, 1, 0];
         if (nRef === 0) {
-            return { affine: [1, 0, 0, 0, 1, 0], centerDx: 0, centerDy: 0 };
+            return { affine: base };
         }
 
         const sqrtW = new Float32Array(nRef);
-        for (let i = 0; i < nRef; i++) sqrtW[i] = Math.sqrt(Math.max(1, refWs[i]));
-
-        const sDx = Math.max(-MAX_SHAKE_SHIFT, Math.min(MAX_SHAKE_SHIFT, Math.round(seedDx)));
-        const sDy = Math.max(-MAX_SHAKE_SHIFT, Math.min(MAX_SHAKE_SHIFT, Math.round(seedDy)));
+        const px0 = new Float32Array(nRef);
+        const py0 = new Float32Array(nRef);
+        for (let i = 0; i < nRef; i++) {
+            sqrtW[i] = Math.sqrt(Math.max(1, refWs[i]));
+            const rx = refXs[i];
+            const ry = refYs[i];
+            px0[i] = base[0] * rx + base[1] * ry + base[2];
+            py0[i] = base[3] * rx + base[4] * ry + base[5];
+        }
 
         const hpCoarse = boxBlur2D(hpFrame, capW, capH, 1);
-        let bestDx = sDx;
-        let bestDy = sDy;
+        let bestDdx = 0;
+        let bestDdy = 0;
         let bestScore = -1;
 
-        function evalShift(dx, dy) {
+        function evalDelta(ddx, ddy) {
             let score = 0;
             for (let i = 0; i < nRef; i++) {
-                const sx = refXs[i] + dx;
-                const sy = refYs[i] + dy;
+                const sx = Math.round(px0[i] + ddx);
+                const sy = Math.round(py0[i] + ddy);
                 if (sx >= 0 && sx < capW && sy >= 0 && sy < capH) {
                     score += hpCoarse[sy * capW + sx] * sqrtW[i];
                 }
             }
-            const ddx = dx - seedDx;
-            const ddy = dy - seedDy;
             return score / (1.0 + 0.0003 * (ddx * ddx + ddy * ddy));
         }
 
-        const yLo = Math.max(-MAX_SHAKE_SHIFT, sDy - SEARCH_STEP_RADIUS);
-        const yHi = Math.min(MAX_SHAKE_SHIFT, sDy + SEARCH_STEP_RADIUS);
-        const xLo = Math.max(-MAX_SHAKE_SHIFT, sDx - SEARCH_STEP_RADIUS);
-        const xHi = Math.min(MAX_SHAKE_SHIFT, sDx + SEARCH_STEP_RADIUS);
-
-        for (let dy = yLo; dy <= yHi; dy += 2) {
-            for (let dx = xLo; dx <= xHi; dx += 2) {
-                const s = evalShift(dx, dy);
+        for (let ddy = -SEARCH_STEP_RADIUS; ddy <= SEARCH_STEP_RADIUS; ddy += 2) {
+            for (let ddx = -SEARCH_STEP_RADIUS; ddx <= SEARCH_STEP_RADIUS; ddx += 2) {
+                const s = evalDelta(ddx, ddy);
                 if (s > bestScore) {
                     bestScore = s;
-                    bestDx = dx;
-                    bestDy = dy;
+                    bestDdx = ddx;
+                    bestDdy = ddy;
                 }
             }
         }
 
-        const cx = bestDx;
-        const cy = bestDy;
-        for (let dy = Math.max(-MAX_SHAKE_SHIFT, cy - 2); dy <= Math.min(MAX_SHAKE_SHIFT, cy + 2); dy++) {
-            for (let dx = Math.max(-MAX_SHAKE_SHIFT, cx - 2); dx <= Math.min(MAX_SHAKE_SHIFT, cx + 2); dx++) {
-                const s = evalShift(dx, dy);
+        const cx = bestDdx;
+        const cy = bestDdy;
+        for (let ddy = cy - 2; ddy <= cy + 2; ddy++) {
+            for (let ddx = cx - 2; ddx <= cx + 2; ddx++) {
+                const s = evalDelta(ddx, ddy);
                 if (s > bestScore) {
                     bestScore = s;
-                    bestDx = dx;
-                    bestDy = dy;
+                    bestDdx = ddx;
+                    bestDdy = ddy;
                 }
             }
         }
 
-        let affine = [1, 0, bestDx, 0, 1, bestDy];
+        let affine = base.slice();
+        affine[2] += bestDdx;
+        affine[5] += bestDdy;
 
         // Sub-pixel IRLS 2D affine refinement against lit anchor peaks
         for (const localR of [7, 3]) {
@@ -504,17 +511,13 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
 
             if (ok) {
                 const det = cand[0] * cand[4] - cand[1] * cand[3];
-                if (det >= 0.88 && det <= 1.12 && Math.abs(cand[1]) <= 0.22 && Math.abs(cand[3]) <= 0.22) {
+                if (det >= 0.85 && det <= 1.18 && Math.abs(cand[1]) <= 0.28 && Math.abs(cand[3]) <= 0.28) {
                     affine = cand;
                 }
             }
         }
 
-        const midX = capW * 0.5;
-        const midY = capH * 0.5;
-        const centerDx = affine[0] * midX + affine[1] * midY + affine[2] - midX;
-        const centerDy = affine[3] * midX + affine[4] * midY + affine[5] - midY;
-        return { affine, centerDx, centerDy };
+        return { affine };
     }
 
     function sampleBilinear(plane, fx, fy, capW, capH) {
@@ -546,138 +549,144 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
         ) * 0.125;
     }
 
-    function sampleOffMax3x3(offLuma, x, y, affine, capW, capH) {
-        const fx = Math.round(affine[0] * x + affine[1] * y + affine[2]);
-        const fy = Math.round(affine[3] * x + affine[4] * y + affine[5]);
-        let maxVal = 0;
-        for (let dy = -1; dy <= 1; dy++) {
-            const yy = fy + dy < 0 ? 0 : fy + dy >= capH ? capH - 1 : fy + dy;
-            const row = yy * capW;
-            for (let dx = -1; dx <= 1; dx++) {
-                const xx = fx + dx < 0 ? 0 : fx + dx >= capW ? capW - 1 : fx + dx;
-                const v = offLuma[row + xx];
-                if (v > maxVal) maxVal = v;
-            }
-        }
-        return maxVal;
-    }
-
     function decodeCapturedFrames(
-        onLuma,
-        offLuma,
-        orderedFrames,
+        onFrame,
+        orderedTrackPlanes,
         bitEntries,
         capW,
         capH,
-        totalLeds,
-        idBits,
-        codeBits
+        cfg
     ) {
-        // 1. Extract NMS LED peak anchors from high-pass filtered ON frame
-        const hpOn = highpassFrame(onLuma, capW, capH, 10, 0.85);
-        const { refXs, refYs, refWs } = selectPeakAnchors(hpOn, capW, capH, 8.0, 280, 6);
+        const totalLeds = cfg.total_leds;
+        const idBits = cfg.id_bits;
+        const parityBits = cfg.parity_bits;
+        const hammingCols = cfg.hamming_cols;
+        const codeBits = cfg.code_bits;
+        const mode = cfg.mode;
+        const hpRadius = Math.min(15, Math.max(8, Math.round(Math.max(capW, capH) / 64)));
 
-        // 2. Track every captured bit frame sequentially in temporal order
-        const affineMap = new Map();
-        let seedDx = 0;
-        let seedDy = 0;
-        let lastAffine = [1, 0, 0, 0, 1, 0];
+        // 1. High-pass ON frame -> peak anchors + candidate active pixels
+        const onTrackPlane = mode === "rg" ? onFrame.maxRg : mode === "rgb" ? onFrame.maxRgb : onFrame.warmRg;
+        const hpOnTrack = highpassFrame(onTrackPlane, capW, capH, hpRadius, 1.0);
+        const { refXs, refYs, refWs } = selectPeakAnchors(hpOnTrack, capW, capH, 8.0, 280, 6);
 
-        for (const frameLuma of orderedFrames) {
-            if (affineMap.has(frameLuma)) continue;
-            const hpF = highpassFrame(frameLuma, capW, capH, 10, 0.85);
-            const res = estimateAffineTransform(hpF, refXs, refYs, refWs, capW, capH, seedDx, seedDy);
-            affineMap.set(frameLuma, res.affine);
-            seedDx = res.centerDx;
-            seedDy = res.centerDy;
-            lastAffine = res.affine;
+        let hpOnGate;
+        if (mode === "rg") {
+            const hpR = highpassFrame(onFrame.channels[0], capW, capH, hpRadius, 1.0);
+            const hpG = highpassFrame(onFrame.channels[1], capW, capH, hpRadius, 1.0);
+            hpOnGate = new Float32Array(hpR.length);
+            for (let i = 0; i < hpR.length; i++) hpOnGate[i] = hpR[i] >= hpG[i] ? hpR[i] : hpG[i];
+        } else {
+            hpOnGate = hpOnTrack;
         }
-
-        // 3. Build aligned ON - OFF difference & high-pass prominence map
-        const nPx = capW * capH;
-        const rawDiff = new Float32Array(nPx);
-        for (let y = 0; y < capH; y++) {
-            const row = y * capW;
-            for (let x = 0; x < capW; x++) {
-                const offVal = sampleOffMax3x3(offLuma, x, y, lastAffine, capW, capH);
-                const d = onLuma[row + x] - offVal;
-                rawDiff[row + x] = d > 0 ? d : 0;
-            }
-        }
-        const hpDiff = highpassFrame(rawDiff, capW, capH, 10, 0.85);
-        const minHp = Math.max(5.0, MIN_ON_DIFF * 0.55);
+        const hpOnSm = boxBlur2D(hpOnGate, capW, capH, 1);
 
         const activeXs = [];
         const activeYs = [];
-        const activeWeights = [];
         for (let y = 0; y < capH; y++) {
             const row = y * capW;
             for (let x = 0; x < capW; x++) {
-                const idx = row + x;
-                if (rawDiff[idx] >= MIN_ON_DIFF && hpDiff[idx] >= minHp) {
+                if (hpOnSm[row + x] >= MIN_ON_HP) {
                     activeXs.push(x);
                     activeYs.push(y);
-                    activeWeights.push(hpDiff[idx]);
                 }
             }
         }
-
         if (activeXs.length === 0) return [];
+
+        // 2. Track every captured bit frame sequentially with CHAINED full 2x3 affine
+        const affineMap = new Map();
+        const hpCache = new Map();
+        let prevAffine = [1, 0, 0, 0, 1, 0];
+
+        function getHp(plane) {
+            let hp = hpCache.get(plane);
+            if (!hp) {
+                hp = highpassFrame(plane, capW, capH, hpRadius, 1.0);
+                hpCache.set(plane, hp);
+            }
+            return hp;
+        }
+
+        for (const trackPlane of orderedTrackPlanes) {
+            if (affineMap.has(trackPlane)) continue;
+            const hpF = getHp(trackPlane);
+            const res = estimateAffineTransform(hpF, refXs, refYs, refWs, capW, capH, prevAffine);
+            affineMap.set(trackPlane, res.affine);
+            prevAffine = res.affine;
+        }
 
         const hiAffines = new Array(codeBits);
         const loAffines = new Array(codeBits);
+        const hiHpPlanes = new Array(codeBits);
+        const loHpPlanes = new Array(codeBits);
         for (let b = 0; b < codeBits; b++) {
-            hiAffines[b] = affineMap.get(bitEntries[b].hiLuma) || [1, 0, 0, 0, 1, 0];
-            loAffines[b] = affineMap.get(bitEntries[b].loLuma) || [1, 0, 0, 0, 1, 0];
+            hiAffines[b] = affineMap.get(bitEntries[b].hiTrack) || [1, 0, 0, 0, 1, 0];
+            loAffines[b] = affineMap.get(bitEntries[b].loTrack) || [1, 0, 0, 0, 1, 0];
+            hiHpPlanes[b] = getHp(bitEntries[b].hiPlane);
+            loHpPlanes[b] = getHp(bitEntries[b].loPlane);
         }
 
-        // 4. Per-pixel parity-checked decoding into per-LED hit lists
+        // 3. Per-pixel Extended Hamming decoding with anti-ringing positive-peak gate
         const hitsById = Array.from({ length: totalLeds }, () => []);
-        const deltasBuf = new Float32Array(codeBits);
-        const absBuf = new Float32Array(codeBits);
+        const bitsBuf = new Uint8Array(codeBits);
 
         for (let i = 0; i < activeXs.length; i++) {
             const x = activeXs[i];
             const y = activeYs[i];
-            const weight = activeWeights[i];
 
             let minConf = 1e9;
+            let sumConf = 0;
+            let minLit = 1e9;
+
             for (let b = 0; b < codeBits; b++) {
-                const hiVal = sampleAffineSmooth(bitEntries[b].hiPlane, x, y, hiAffines[b], capW, capH);
-                const loVal = sampleAffineSmooth(bitEntries[b].loPlane, x, y, loAffines[b], capW, capH);
+                const hiVal = sampleAffineSmooth(hiHpPlanes[b], x, y, hiAffines[b], capW, capH);
+                const loVal = sampleAffineSmooth(loHpPlanes[b], x, y, loAffines[b], capW, capH);
+                const lit = hiVal >= loVal ? hiVal : loVal;
+                if (lit < minLit) minLit = lit;
                 const d = hiVal - loVal;
-                const ad = Math.abs(d);
-                deltasBuf[b] = d;
-                absBuf[b] = ad;
+                const ad = d >= 0 ? d : -d;
                 if (ad < minConf) minConf = ad;
+                sumConf += ad;
+                bitsBuf[b] = d > 0 ? 1 : 0;
             }
 
-            if (minConf < MIN_BIT_DIFF) continue;
+            if (minConf < MIN_BIT_DIFF || minLit < MIN_POS_PEAK) continue;
+            const avgConf = sumConf / codeBits;
+            if (avgConf < MIN_AVG_DIFF) continue;
 
-            // Relative confidence guard against washed/mixed overlap pixels
-            const sortedAbs = Array.from(absBuf).sort((a, b) => a - b);
-            const medConf = sortedAbs[codeBits >> 1];
-            if (minConf < 0.10 * medConf) continue;
-
+            // Verify Extended Hamming syndrome == 0 and overall parity == 0
+            let syn = 0;
+            let pAll = 0;
             let ledId = 0;
             for (let b = 0; b < idBits; b++) {
-                if (deltasBuf[b] > 0) ledId |= 1 << b;
+                if (bitsBuf[b]) {
+                    ledId |= 1 << b;
+                    syn ^= hammingCols[b];
+                    pAll ^= 1;
+                }
             }
             if (ledId >= totalLeds) continue;
 
-            const parityBit = deltasBuf[idBits] > 0 ? 1 : 0;
-            if ((popcount(ledId) & 1) !== parityBit) continue;
+            for (let p = 0; p < parityBits; p++) {
+                if (bitsBuf[idBits + p]) {
+                    syn ^= 1 << p;
+                    pAll ^= 1;
+                }
+            }
+            if (syn !== 0) continue;
+            if ((pAll ^ bitsBuf[idBits + parityBits]) !== 0) continue;
 
-            hitsById[ledId].push([x, y, weight]);
+            hitsById[ledId].push([x, y, avgConf * minConf]);
         }
 
-        // 5. Dominant spatial cluster extraction per LED ID (immune to isolated stray halo pixels)
+        // 4. Dominant spatial cluster extraction per LED ID
         const radSq = CLUSTER_RADIUS * CLUSTER_RADIUS;
         const points = [];
 
         for (let id = 0; id < totalLeds; id++) {
             const hits = hitsById[id];
-            if (hits.length === 0) continue;
+            if (hits.length < MIN_CLUSTER_PIXELS) continue;
 
             let bestIdx = 0;
             let bestW = -1;
@@ -710,9 +719,8 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
                 }
             }
 
-            if (inCount === 0 || inW <= 0) continue;
-            if (inCount === 1 && bestW < 22.0) continue;
-            if (inW < 0.65 * totalW) continue;
+            if (inCount < MIN_CLUSTER_PIXELS || inW <= 0) continue;
+            if (inW < MIN_CLUSTER_RATIO * totalW) continue;
 
             points.push([id, Number((sumX / inW).toFixed(2)), Number((sumY / inW).toFixed(2))]);
         }
@@ -818,36 +826,43 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
         offscreen.width = capW;
         offscreen.height = capH;
 
-        const brightness = Number(brightnessSlider.value) || 130;
-        const settleMs = Number(settleSlider.value) || 130;
+        const brightness = Number(brightnessSlider.value) || 180;
+        const settleMs = Number(settleSlider.value) || 90;
 
         try {
             const cfg = await ensureConfig();
             const seq = cfg.sequence;
             const nBits = cfg.code_bits;
 
-            let offLuma = null;
-            let onLuma = null;
+            let onFrame = null;
             let onImgData = null;
-            const orderedBitLumas = [];
+            const orderedTrackPlanes = [];
             const bitEntries = Array.from({ length: nBits }, () => ({
                 hiPlane: null,
                 loPlane: null,
-                hiLuma: null,
-                loLuma: null,
+                hiTrack: null,
+                loTrack: null,
             }));
 
-            // Kick off step 0 (ON) with an extra warm-up so phone auto-exposure
-            // locks onto the lit tree and thumb-tap shake settles before frame 0.
+            // Warm up camera AE/AWB at 50% bit-frame density (absorbs tap shake too)
+            if (seq.length > 2) {
+                setBanner("Preparing camera...");
+                await sendPattern({ ...seq[1], brightness });
+                await sleep(ON_WARMUP_MS);
+            }
+
             let pendingReq = sendPattern({ ...seq[0], brightness });
 
             for (let i = 0; i < seq.length; i++) {
                 const step = seq[i];
-                setBanner(`Hold steady · ${i + 1} / ${seq.length}`);
+                if (step.kind === "off") {
+                    await pendingReq;
+                    break;
+                }
+                setBanner(`Hold steady · ${i + 1} / ${seq.length - 1}`);
 
                 await pendingReq;
-                const waitMs = i === 0 ? Math.max(ON_WARMUP_MS, settleMs * 2) : settleMs;
-                await sleep(waitMs);
+                await sleep(settleMs);
                 await waitForFreshVideoFrame();
 
                 // Snapshot current video frame to GPU canvas immediately (<1ms),
@@ -856,32 +871,31 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
                 pendingReq = i + 1 < seq.length ? sendPattern({ ...seq[i + 1], brightness }) : null;
 
                 const frame = extractCanvasBuffers(capW, capH, step.kind === "on");
-                const alignPlane = cfg.mode === "rgb" ? frame.maxRgb : frame.luma;
+                const trackPlane =
+                    cfg.mode === "rg" ? frame.maxRg : cfg.mode === "rgb" ? frame.maxRgb : frame.warmRg;
                 if (step.kind === "on") {
-                    onLuma = alignPlane;
+                    onFrame = frame;
                     onImgData = frame.imgData;
-                } else if (step.kind === "off") {
-                    offLuma = alignPlane;
-                } else if (step.kind === "rgb_bit") {
-                    orderedBitLumas.push(alignPlane);
+                } else if (step.kind === "rg_bit" || step.kind === "rgb_bit") {
+                    orderedTrackPlanes.push(trackPlane);
                     for (let ch = 0; ch < step.bits.length; ch++) {
                         const bitIdx = step.bits[ch];
                         if (step.value === 1) {
                             bitEntries[bitIdx].hiPlane = frame.channels[ch];
-                            bitEntries[bitIdx].hiLuma = alignPlane;
+                            bitEntries[bitIdx].hiTrack = trackPlane;
                         } else {
                             bitEntries[bitIdx].loPlane = frame.channels[ch];
-                            bitEntries[bitIdx].loLuma = alignPlane;
+                            bitEntries[bitIdx].loTrack = trackPlane;
                         }
                     }
                 } else if (step.kind === "bit") {
-                    orderedBitLumas.push(alignPlane);
+                    orderedTrackPlanes.push(trackPlane);
                     if (step.value === 1) {
-                        bitEntries[step.bit].hiPlane = frame.luma;
-                        bitEntries[step.bit].hiLuma = alignPlane;
+                        bitEntries[step.bit].hiPlane = frame.warmRg;
+                        bitEntries[step.bit].hiTrack = trackPlane;
                     } else {
-                        bitEntries[step.bit].loPlane = frame.luma;
-                        bitEntries[step.bit].loLuma = alignPlane;
+                        bitEntries[step.bit].loPlane = frame.warmRg;
+                        bitEntries[step.bit].loTrack = trackPlane;
                     }
                 }
             }
@@ -890,15 +904,12 @@ window.createTreeScanner = function createTreeScanner({ showToast, onCoordsSaved
             await sleep(0); // let banner repaint before CPU work
 
             const points = decodeCapturedFrames(
-                onLuma,
-                offLuma,
-                orderedBitLumas,
+                onFrame,
+                orderedTrackPlanes,
                 bitEntries,
                 capW,
                 capH,
-                cfg.total_leds,
-                cfg.id_bits,
-                cfg.code_bits
+                cfg
             );
 
             drawDetectionOverlay(onImgData, points, capW, capH);

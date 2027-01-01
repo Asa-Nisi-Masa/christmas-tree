@@ -17,8 +17,11 @@ from christmas_tree.common import effect_registry
 from christmas_tree.common.scanner import (
     CameraView,
     get_pattern_mask,
+    get_rg_pattern_colors,
     get_rgb_pattern_colors,
     get_scan_sequence,
+    hamming_data_columns,
+    hamming_parity_bits,
     num_code_bits,
     num_id_bits,
     reconstruct_3d,
@@ -179,14 +182,19 @@ def fill():
 
 @app.route("/scan/config")
 def scan_config():
-    use_rgb = request.args.get("mode", "mono") == "rgb"
+    mode = request.args.get("mode", "rg")
+    if mode not in ("rg", "mono", "rgb"):
+        mode = "rg"
+    id_bits = num_id_bits(TOTAL_LEDS)
     return jsonify(
         {
             "total_leds": TOTAL_LEDS,
-            "id_bits": num_id_bits(TOTAL_LEDS),
+            "id_bits": id_bits,
+            "parity_bits": hamming_parity_bits(id_bits),
+            "hamming_cols": hamming_data_columns(id_bits),
             "code_bits": num_code_bits(TOTAL_LEDS),
-            "mode": "rgb" if use_rgb else "mono",
-            "sequence": get_scan_sequence(TOTAL_LEDS, rgb=use_rgb),
+            "mode": mode,
+            "sequence": get_scan_sequence(TOTAL_LEDS, mode=mode),
         }
     )
 
@@ -211,13 +219,14 @@ def scan_pattern():
     if state.light_show is not None and state.light_show.is_running():
         state.light_show.stop(clear_pixels=False)
 
-    brightness = payload.get("brightness", 120)
+    brightness = payload.get("brightness", 180)
     try:
         brightness = max(10, min(255, int(brightness)))
     except (TypeError, ValueError):
         return jsonify({"error": "brightness must be an integer"}), 400
 
-    color_on = (brightness, brightness, brightness)
+    # Zero-blue Warm RG avoids blue diffuse fog, AWB shifts, and 5V treetop voltage drop
+    color_on = (brightness, max(10, min(255, int(round(brightness * 0.72)))), 0)
     color_off = (0, 0, 0)
 
     if kind == "off":
@@ -245,6 +254,22 @@ def scan_pattern():
             mask = get_pattern_mask(TOTAL_LEDS, bit, value)
             _MONO_MASK_CACHE[key] = mask
         _set_all_pixels([color_on if is_lit else color_off for is_lit in mask])
+        return "", 204
+
+    if kind == "rg_bit":
+        bits = payload.get("bits")
+        value = payload.get("value")
+        n_bits = num_code_bits(TOTAL_LEDS)
+        if (
+            not isinstance(bits, list)
+            or not (1 <= len(bits) <= 2)
+            or any(not isinstance(b, int) or isinstance(b, bool) or not (0 <= b < n_bits) for b in bits)
+        ):
+            return jsonify({"error": f"bits must be a list of 1..2 integers in 0..{n_bits - 1}"}), 400
+        if not isinstance(value, int) or isinstance(value, bool) or value not in (0, 1):
+            return jsonify({"error": "value must be 0 or 1"}), 400
+
+        _set_all_pixels(get_rg_pattern_colors(TOTAL_LEDS, bits, value, brightness))
         return "", 204
 
     if kind == "rgb_bit":
@@ -292,7 +317,7 @@ def scan_pattern():
         _set_all_pixels(colors)
         return "", 204
 
-    return jsonify({"error": "kind must be 'off', 'on', 'bit', 'rgb_bit', or 'leds'"}), 400
+    return jsonify({"error": "kind must be 'off', 'on', 'bit', 'rg_bit', 'rgb_bit', or 'leds'"}), 400
 
 
 def _backup_existing_coordinates(path: str) -> str | None:
