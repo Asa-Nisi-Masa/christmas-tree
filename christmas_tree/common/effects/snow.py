@@ -16,9 +16,9 @@ def snow(pixels, coords):
     snow_color = (110, 140, 255)
 
     xs, ys, zs = np.array(list(coords.values())).T
-    y_min, y_max = ys.min(), ys.max()
-    lower_half = ys < (y_min + y_max) / 2
-    spread = np.percentile(np.hypot(xs, zs)[lower_half], 90)
+    y_min, y_max = float(ys.min()), float(ys.max())
+    lower_half = ys < 0.5 * (y_min + y_max)
+    spread = float(np.percentile(np.hypot(xs, zs)[lower_half], 90)) if np.any(lower_half) else 0.5
 
     def _new_flake():
         angle = np.random.uniform(0, 2 * np.pi)

@@ -13,7 +13,7 @@ def spiral(pixels, coords):
     color = random_color()
 
     xs, ys, zs = np.array(list(coords.values())).T
-    y_min, y_max = float(np.percentile(ys, 2)), float(np.percentile(ys, 98))
+    y_min, y_max = float(ys.min()), float(ys.max())
     y_mid = 0.5 * (y_min + y_max)
     y_amp = 0.45 * (y_max - y_min)
     lower_half = ys < y_mid

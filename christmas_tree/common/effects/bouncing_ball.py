@@ -13,9 +13,9 @@ def bouncing_ball(pixels, coords):
     decay = 1.3
 
     xs, ys, zs = np.array(list(coords.values())).T
-    y_min, y_max = ys.min(), ys.max()
-    lower_half = ys < (y_min + y_max) / 2
-    base_radius = np.percentile(np.hypot(xs, zs)[lower_half], 90)
+    y_min, y_max = float(ys.min()), float(ys.max())
+    lower_half = ys < 0.5 * (y_min + y_max)
+    base_radius = float(np.percentile(np.hypot(xs, zs)[lower_half], 90)) if np.any(lower_half) else 0.5
     floor = y_min + 0.05
 
     def _radius_at(y):

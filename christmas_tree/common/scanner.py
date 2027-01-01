@@ -1237,15 +1237,46 @@ def _align_and_scale_tree(
     pts = np.array([points_3d[i] for i in ids], dtype=np.float64)
     aligned = (R_align @ pts.T).T
 
-    # Robust centering: median horizontally, percentile midpoint vertically
+    # Remove gross 3D spatial outliers (e.g. near-parallel 2-view depth blowups
+    # that still pass reprojection checks) before final min/max vertical scaling.
+    if len(aligned) >= 10:
+        cx_c = float(np.median(aligned[:, 0]))
+        cz_c = float(np.median(aligned[:, 2]))
+        y_lo_c, y_hi_c = np.percentile(aligned[:, 1], [2, 98])
+        cy_c = 0.5 * float(y_lo_c + y_hi_c)
+        coarse_half_h = max(0.5 * float(y_hi_c - y_lo_c), 1e-6)
+        coarse = (aligned - np.array([cx_c, cy_c, cz_c], dtype=np.float64)) / coarse_half_h
+
+        radii = np.hypot(coarse[:, 0], coarse[:, 2])
+        r_p95 = float(np.percentile(radii, 95))
+        keep = (np.abs(coarse[:, 1]) <= 1.5) & (radii <= max(2.2 * r_p95, 2.0))
+
+        # Nearest-neighbor statistical outlier removal for isolated floating points
+        kept_idx = np.flatnonzero(keep)
+        if len(kept_idx) >= 10:
+            pts_k = coarse[kept_idx]
+            dists = np.linalg.norm(pts_k[:, None, :] - pts_k[None, :, :], axis=2)
+            k_nn = min(5, len(kept_idx) - 1)
+            nn_mean = np.partition(dists, k_nn, axis=1)[:, 1 : k_nn + 1].mean(axis=1)
+            med_nn = float(np.median(nn_mean))
+            mad_nn = float(np.median(np.abs(nn_mean - med_nn)))
+            p95_nn = float(np.percentile(nn_mean, 95))
+            nn_thresh = max(med_nn + 10.0 * 1.4826 * mad_nn, 3.0 * p95_nn, 0.25)
+            keep[kept_idx[nn_mean > nn_thresh]] = False
+
+        if int(np.sum(keep)) >= 4:
+            ids = [led_id for led_id, ok in zip(ids, keep) if ok]
+            aligned = aligned[keep]
+
+    # Center horizontally at median, scale clean vertical [min, max] to [-target_half_height, +target_half_height]
     cx = float(np.median(aligned[:, 0]))
     cz = float(np.median(aligned[:, 2]))
-    y_lo, y_hi = np.percentile(aligned[:, 1], [2, 98])
-    cy = 0.5 * float(y_lo + y_hi)
+    y_min, y_max = float(aligned[:, 1].min()), float(aligned[:, 1].max())
+    cy = 0.5 * (y_min + y_max)
     center = np.array([cx, cy, cz], dtype=np.float64)
     aligned -= center
 
-    half_h = 0.5 * float(y_hi - y_lo)
+    half_h = 0.5 * (y_max - y_min)
     scale = (target_half_height / half_h) if half_h > 1e-6 else 1.0
     aligned *= scale
 
@@ -1529,6 +1560,8 @@ def reconstruct_3d(
     coords_out, cam_positions = _align_and_scale_tree(
         final_points, poses_list, target_half_height=target_half_height
     )
+    per_led_views = {led_id: per_led_views[led_id] for led_id in coords_out}
+
     mean_err = float(np.mean(all_errors_px)) if all_errors_px else 0.0
     median_err = float(np.median(all_errors_px)) if all_errors_px else 0.0
 

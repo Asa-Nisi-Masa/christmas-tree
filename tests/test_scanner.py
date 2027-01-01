@@ -474,3 +474,25 @@ def test_reconstruct_invalid_inputs():
     v2 = CameraView(640, 480, {0: (110.0, 100.0), 1: (210.0, 200.0)})
     with pytest.raises(ValueError):
         reconstruct_3d([v1, v2])
+
+
+def test_align_and_scale_tree_filters_spatial_outliers_and_scales_exact_minmax():
+    from christmas_tree.common.scanner import _align_and_scale_tree
+
+    gt_points = _make_synthetic_cone_tree(n_leds=100, seed=5)
+    # Camera +Y is down, so negate y to place cone in camera world coordinates
+    pts_3d = {lid: np.array([p[0], -p[1], p[2]], dtype=np.float64) for lid, p in gt_points.items()}
+    # Inject a depth-blowup abyss outlier and a far horizontal outlier
+    pts_3d[998] = np.array([0.0, 6.0, 0.0], dtype=np.float64)  # y = -6.0 after +y up flip
+    pts_3d[999] = np.array([5.0, 0.0, 0.0], dtype=np.float64)
+
+    poses = [(np.eye(3, dtype=np.float64), np.array([0.0, 0.0, 3.0]))]
+    coords_out, _ = _align_and_scale_tree(pts_3d, poses, target_half_height=1.0)
+
+    assert 998 not in coords_out
+    assert 999 not in coords_out
+    assert len(coords_out) == 100
+
+    ys = np.array([p[1] for p in coords_out.values()])
+    assert np.isclose(ys.min(), -1.0, atol=1e-6)
+    assert np.isclose(ys.max(), 1.0, atol=1e-6)
